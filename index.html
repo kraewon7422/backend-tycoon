@@ -319,6 +319,20 @@ details.hint[open] summary::after{content:"−"}
 .t-tip{margin-top:14px;padding:8px 12px;border-left:3px solid var(--accent);background:var(--paper-2);font-size:14px}
 .t-sub{margin-top:22px}
 .lvl-row.tut{background:var(--paper-2)}
+.mode-list .lvl-n{font-size:18px}
+.lvl-ch{font:600 12px var(--mono);color:var(--ink-2);margin-left:6px;white-space:nowrap}
+.ch-list,.perk-list,.th-list{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:8px}
+.ch-btn,.perk-btn{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;width:100%;text-align:left;padding:10px 12px;border:1.5px solid var(--ink);background:var(--paper);color:var(--ink);font:inherit;cursor:pointer;min-height:44px}
+.ch-btn:hover,.perk-btn:hover{background:var(--paper-3)}
+.ch-btn b,.perk-btn b{font-weight:700}
+.ch-btn span,.perk-btn span{grid-column:1;color:var(--ink-2);font-size:14px}
+.ch-btn em{grid-row:1 / span 2;grid-column:2;align-self:center;font:700 12px var(--mono);font-style:normal;text-transform:uppercase;color:var(--good)}
+.th-list li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;border-left:3px solid var(--warn);padding:2px 0 2px 10px}
+.th-list li span{grid-column:1;color:var(--ink-2);font-size:14px}
+.th-list li .tchip{grid-row:1 / span 2;grid-column:2;align-self:center}
+.ch-banner{display:inline-block;margin:6px 0 0;padding:3px 8px;border:1.5px solid var(--ink);font:700 12px var(--mono);text-transform:uppercase;letter-spacing:.04em;background:var(--paper-3)}
+.share{width:100%;min-height:96px;margin-top:8px;padding:8px;font:13px/1.45 var(--mono);color:var(--ink);background:var(--paper-2);border:1.5px solid var(--line-2);resize:vertical}
+.pm-mode{font-weight:700;margin-top:6px}
 .btn.sm{min-height:34px;padding:0 12px;font-size:13.5px}
 .badges{list-style:none;margin:8px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));border-top:1.5px solid var(--ink);border-left:1px solid var(--line-2)}
 .badge{display:grid;grid-template-columns:30px minmax(0,1fr);column-gap:10px;align-items:center;padding:8px 10px;border-right:1px solid var(--line-2);border-bottom:1px solid var(--line-2)}
@@ -389,7 +403,9 @@ details.hint[open] summary::after{content:"−"}
       <div class="t-foot"><button class="btn primary" id="tBook" type="button" data-act="book"></button><button class="btn" id="tLang" type="button"></button></div>
     </div>
     <div class="t-right">
-      <h2 class="cap" data-t="incidents"></h2>
+      <h2 class="cap" data-t="modes"></h2>
+      <ol class="lvl-list mode-list" id="modeList"></ol>
+      <h2 class="cap t-sub" data-t="incidents"></h2>
       <ol class="lvl-list" id="lvlList"></ol>
       <h2 class="cap t-sub" data-t="badges"></h2>
       <ul class="badges" id="badgeList"></ul>
@@ -445,6 +461,7 @@ details.hint[open] summary::after{content:"−"}
           <dt data-t="usersLost"></dt><dd id="kvLost">0</dd>
           <dt data-t="perSecNet"></dt><dd id="kvNet">$0</dd>
           <dt data-t="timeLeft"></dt><dd id="kvLeft">0:00</dd>
+          <dt id="kvXk" hidden></dt><dd id="kvX" hidden></dd>
         </dl>
         <p class="coach" id="coach"></p>
         <details class="hint" id="hintBox"><summary data-t="hint"></summary><p id="hintText"></p></details>
@@ -490,24 +507,36 @@ const TYPES = {
   shard:   { cap:[200,450,1000],    price:[250,300,600], upkeep:[0.8,1.8,4],   base:0.008, timeout:2, crashAfter:6, reboot:8, boot:6 },
   // a copy of the main DB in the other zone. Takes no traffic until the main DB dies, then gets promoted (failover)
   standby: { cap:[200,450,1000],    price:[250,300,600], upkeep:[0.8,1.8,4],   base:0.008, timeout:2, crashAfter:6, reboot:8, boot:6 },
+  // v9: a publish/subscribe broker. Each chat message is handed to it once and it delivers a copy to every web server
+  broker:  { cap:[4000,10000,25000], price:[150,200,400], upkeep:[0.5,1,2], base:0.004, crashAfter:5, reboot:4, boot:2 },
+  // v9: a pool of background workers. It takes job pieces from the message queue, away from the web servers
+  worker:  { cap:[150,350,800],     price:[120,150,300], upkeep:[0.4,0.8,1.6], base:0.05, crashAfter:5, reboot:4, boot:3 },
+  // v9: a second region overseas: web servers + a read copy of the data next to the users there
+  region:  { cap:[300,700,1600],    price:[300,400,700], upkeep:[1.5,3,6],   base:0.03, crashAfter:5, reboot:6, boot:5 },
 };
 const SERVERS = ['s0','s1','s2','s3','s4','s5'], REPLICAS = ['r0','r1'];
-const SLOT_TYPE = { cdn:'cdn', lim:'limiter', lb:'lb', cache:'cache', mq:'queue', db:'db', r0:'replica', r1:'replica', db2:'shard', stby:'standby' };
+const SLOT_TYPE = { cdn:'cdn', lim:'limiter', lb:'lb', cache:'cache', mq:'queue', db:'db', r0:'replica', r1:'replica', db2:'shard', stby:'standby', ps:'broker', wk:'worker', rg:'region' };
 SERVERS.forEach(s => SLOT_TYPE[s] = 'server');
-const SLOTS = ['cdn','lim','lb',...SERVERS,'cache','mq','db','r0','r1','db2','stby'];
-// v8 slots only exist in the incidents that teach them (they sit where the replicas would be drawn)
-const NEW8 = ['db2','stby'];
+const SLOTS = ['cdn','lim','lb',...SERVERS,'cache','mq','db','r0','r1','db2','stby','ps','wk','rg'];
+// v8/v9 slots only exist in the incidents that teach them (most sit where the replicas would be drawn)
+const NEW8 = ['db2','stby','ps','wk','rg'];
 const isPrim = c => c.type === 'db' || c.type === 'shard'; // a primary: takes writes
 // each web server keeps a pool of DB connections. A request that needs the DB holds one for as long as the DB takes
 const POOL = [12, 30, 70];
 // policies bought once (or switched) in the Policies card. canary must be chosen before the deploy starts
 const POLICY = { backoff:{ price:BACKOFF_PRICE }, breaker:{ price:80 }, idem:{ price:40 }, autoscale:{ price:100 }, canary:{ price:0 }, degrade:{ price:0, toggle:true },
-  shardkey:{ price:0, toggle:true }, ttl:{ price:0, toggle:true }, ryw:{ price:60 }, coalesce:{ price:80 } };
+  shardkey:{ price:0, toggle:true }, ttl:{ price:0, toggle:true }, ryw:{ price:60 }, coalesce:{ price:80 }, jobprio:{ price:0, toggle:true }, geodns:{ price:50 } };
+// v9: open WebSocket connections one web server can hold (each one keeps memory and a socket)
+const CONN = [3000, 8000, 20000];
+const JOB_WEB = 3;     // CPU units one job piece costs on a web server (a worker is sized in pieces/s)
+const JOB_DB = 0.5;     // DB units each piece of the batch job costs when it writes its result
+const FAR_TRIPS = 0.6;  // overseas page loads that give up when every round trip crosses the ocean
+const FAR_TRIPS_CDN = 0.3; // with a CDN, pictures and scripts come from a nearby edge: fewer slow trips
 const TTL_SHORT_HIT = 0.6;   // a 5 s TTL keeps 60% of the hits a long TTL gets
 const COALESCE = 0.9;        // single-flight: 9 of 10 extra misses for the same key wait for one DB fetch
 const FAILOVER = 4;          // seconds to notice the primary is dead and promote the standby
-// zones: even servers + the data tier live in zone A, odd servers and the standby in zone B. LB and CDN span zones
-const zoneOf = k => /^s[024]$/.test(k) || ['db','cache','mq','lim'].includes(k) ? 'A' : /^s[135]$/.test(k) || ['stby','db2','r0','r1'].includes(k) ? 'B' : null;
+// zones: even servers + the data tier live in zone A, odd servers and the standby in zone B. LB, CDN and the edge rate limiter span zones
+const zoneOf = k => /^s[024]$/.test(k) || ['db','cache','mq'].includes(k) ? 'A' : /^s[135]$/.test(k) || ['stby','db2','r0','r1'].includes(k) ? 'B' : null;
 const AUTO_RATE = 1.6; // on-demand servers cost 60% more per second
 const BRK_OPEN = 0.8, BRK_CLOSE = 0.4, BRK_WAIT = 6, BRK_PROBE = 0.25;
 
@@ -583,6 +612,25 @@ const LEVELS = [
     outage:{ t:35, dur:50 }, traffic:[[0,330],[130,360]],
     policies:[], newSlots:['standby'], spike:{ t:35, k:'cd_zone' }, slots:['lb',...SERVERS,'cache','db','stby'],
     pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.7,0.93], moneyGoal:1680, events:[{t:35,k:'zoneDown'},{t:85,k:'zoneUp'}] },
+  // 13: live chat during a concert stream. Every viewer keeps a WebSocket open; every message must reach every viewer.
+  // Many servers without a pub/sub broker means each message only reaches the viewers on its own server
+  { id:'chat', clock:[19,58,30], dur:110, money:1500, rev:0.03, write:0.85, lock:0, botDb:0.5, seed:144, gradeBy:'req',
+    ws:{ users:[[0,4000],[30,6000],[30.1,26000],[90,26000],[105,9000],[110,7000]] },
+    traffic:[[0,80],[30,110],[30.1,620],[90,600],[105,220],[110,160]],
+    slots:['lb',...SERVERS,'cache','mq','db','ps'], newSlots:['broker'], spike:{ t:30.1, k:'cd_chat' },
+    pre:{ lb:0, s0:1, cache:0, mq:0, db:1 }, goal:[0.6,0.95], moneyGoal:1250, events:[{t:30.1,k:'n_live'}] },
+  // 14: 03:00 settlement batch. 28,000 pieces of work must finish before the 04:45 bank cut-off while overseas users keep shopping
+  { id:'batch', clock:[2,59,40], dur:120, money:1200, rev:0.04, write:0.15, lock:0, botDb:0.5, seed:155,
+    job:{ t0:20, units:28000, due:105 },
+    traffic:[[0,420],[120,450]], policies:['backoff','jobprio'], newPolicies:['jobprio'],
+    slots:['lb',...SERVERS,'cache','mq','db','wk'], newSlots:['worker'], spike:{ t:20, k:'cd_batch' },
+    pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.85,0.97], moneyGoal:1950, events:[{t:20,k:'jobStart'}] },
+  // 15: global launch at midnight in Korea, which is daytime in America. Far users give up on slow pages
+  { id:'global', clock:[23,59,30], dur:120, money:1700, rev:0.05, write:0.1, lock:0, botDb:0.5, seed:166, static:0.4,
+    geo:{ far:[[0,0.1],[29,0.15],[31,0.7],[120,0.7]] },
+    traffic:[[0,200],[29,240],[31,700],[120,720]], policies:['backoff','geodns'], newPolicies:['geodns'],
+    slots:['cdn','lb',...SERVERS,'cache','db','rg'], newSlots:['region'], spike:{ t:30, k:'cd_global' },
+    pre:{ lb:0, s0:1, s1:1, s2:1, s3:1, cache:0, db:1 }, goal:[0.75,0.95], moneyGoal:3300, events:[{t:30,k:'n_launch'}] },
   { id:'sandbox', clock:[12,0,0], dur:Infinity, money:Infinity, rev:0, write:0.2, lock:0, botDb:0.5, seed:99,
     slots:ALL_BUT('cdn'), policies:['backoff','breaker','autoscale','degrade','ttl','coalesce'],
     pre:{ lb:0, s0:0, s1:0, cache:0, db:0 }, goal:[0.95,0.99], moneyGoal:0, events:[] },
@@ -618,14 +666,14 @@ function newComp(type, slot, lvl, booting){
 }
 
 function newGame(id){
-  const L = LEVEL(id);
+  const L = typeof id === 'object' ? id : LEVEL(id); id = L.id;
   const S = { level:L, t:0, tick:0, started:false, over:null, money:L.money, comps:{}, backoff:false,
     breaker:false, idem:false, autoscale:false, canary:false, degrade:false, brk:'closed', brkT:0, dbWp:0, dbFp:0,
     shardkey:false, ttl:false, ryw:false, coalesce:false, zoneDown:false, foT:0, stampT:-99, staleT:-99,
-    asHot:0, asCold:0, asCd:0, deployed:false, deployAll:false, rbT:null, rolledBack:false, dupes:0,
+    asHot:0, asCold:0, asCd:0, jobprio:false, geodns:false, jobDone:0, jobDoneT:null, jobLateT:null, wsU:0, wsCap:0, wsDl:1, farF:0, deployed:false, deployAll:false, rbT:null, rolledBack:false, dupes:0,
     retry: Array.from({ length:RING }, () => new Float64Array(MAXATT + 1)), lastMix: [1,0,0,0,0], F:0,
     tot:{ newUsers:0, success:0, lost:0, attempts:0, fails:0, botIn:0, botBlocked:0, crashes:0, revenue:0, upkeep:0, committed:0, penalty:0, dupeCost:0, cdn:0, staleC:0, staleR:0 },
-    failBy:{}, stat:{ dbDarkT:0, noLBFail:0, coldFail:0, srvB:0, srvAll:0, dbB:0, dbAll:0, botFailSrv:0, hadLimiter:false, maxRetryShare:0, poolFail:0, poolT:0, stampFail:0, zoneSrv:0, zoneDb:0, failovers:0, herdT:0, zoneShortT:0 },
+    failBy:{}, stat:{ dbDarkT:0, noLBFail:0, coldFail:0, srvB:0, srvAll:0, dbB:0, dbAll:0, botFailSrv:0, hadLimiter:false, maxRetryShare:0, poolFail:0, poolT:0, stampFail:0, zoneSrv:0, zoneDb:0, failovers:0, herdT:0, zoneShortT:0, connT:0, jobSrvT:0, far:0, noGeoT:0 },
     hist:[], acc:{ inL:0, inB:0, ok:0, fail:0, retry:0, latN:0, latSum:0, p99:0, stale:0 }, lat:{ avg:0, p50:0, p99:0 },
     log:[], pager:[], flows:{}, drops:{}, upkeepNow:0, peak:0, worstP99:0, slaSec:0, lowT:-99, retryT:-99,
     sb: id === 'sandbox' ? { rps:300, write:0.2, bot:0, lock:false, spike:0 } : null };
@@ -682,6 +730,137 @@ function crash(S, k, why){
   if (why !== 'scripted') { c.crashes++; S.tot.crashes++; logE(S, 'crash', k); page(S, 'crash', k); }
 }
 
+
+// ---- v9: generated incidents (Daily Incident, On-call) and challenges ----
+// a threat is one kind of trouble placed on the timeline. Every one reuses a mechanic an incident teaches
+const GEN_THREATS = ['wave', 'writes', 'bots', 'static', 'cold', 'slow', 'deploy', 'outage'];
+const GEN_EASY = ['wave', 'writes', 'bots', 'static', 'cold'];
+const GEN_NEWS = { wave:'n_wave', writes:'n_rush', bots:'n_attack', static:'n_exam', cold:'n_wave', slow:'n_slow', deploy:null, outage:null };
+const GEN_POL = ['backoff', 'breaker', 'degrade', 'coalesce', 'autoscale'];
+function genIncident(seed, o){
+  o = o || {};
+  const mode = o.mode || 'daily', n = o.n || 1, r = mulberry(seed >>> 0);
+  const pool = (mode === 'oncall' && n <= 2 ? GEN_EASY : GEN_THREATS).slice(), th = [];
+  const want = mode === 'daily' ? 3 : Math.min(4, 1 + Math.floor((n + 1) / 2));
+  while (th.length < want && pool.length) th.push(pool.splice(Math.floor(r() * pool.length), 1)[0]);
+  const sc = mode === 'daily' ? 1 : 0.8 + 0.16 * (n - 1) + 0.006 * (n - 1) * (n - 1); // keeps growing until no build can hold it
+  const dur = 120, base = Math.round(170 * sc * (0.9 + r() * 0.2)), gap = 88 / th.length, at = {};
+  th.forEach((k, i) => { at[k] = Math.round((22 + i * gap + r() * gap * 0.35) * 10) / 10; });
+  const tr = new Float64Array(dur + 1).fill(base), bt = new Float64Array(dur + 1);
+  const bump = (arr, t0, amp, hold) => { for (let i = 0; i <= dur; i++) { const x = i - t0; const f = x < 0 ? 0 : x < 3 ? x / 3 : x < 3 + hold ? 1 : x < 11 + hold ? 1 - (x - 3 - hold) / 8 : 0; arr[i] += amp * f; } };
+  const L = { id:mode, gen:true, n, threats:th, at, dur, money:o.money != null ? o.money : 2200, rev:0.06, write:0.1, lock:0, botDb:0.5,
+    seed:(seed >>> 0) % 100000 + 1, clock:[[9, 13, 19, 21][Math.floor(r() * 4)], 59, 0], events:[], pre:{ lb:0, s0:0, s1:0, cache:0, db:0 },
+    slots:SLOTS.filter(k => !NEW8.includes(k) || k === 'stby'), policies:GEN_POL.slice(), goal:[0.85, 0.95] };
+  for (const k of th) {
+    const t0 = at[k];
+    if (GEN_NEWS[k]) L.events.push({ t:t0, k:GEN_NEWS[k] });
+    if (k === 'wave') bump(tr, t0, base * (2 + r() * 0.8), 12);
+    else if (k === 'writes') { bump(tr, t0, base * 1.6, 14); L.writeKf = [[0, 0.1], [t0, 0.1], [t0 + 2, 0.5], [t0 + 17, 0.5], [t0 + 25, 0.1]]; }
+    else if (k === 'bots') bump(bt, t0, Math.round(2200 * sc), 22);
+    else if (k === 'static') { L.static = 0.6; bump(tr, t0, base * 2.4, 14); }
+    else if (k === 'cold') { bump(tr, t0, base * 1.5, 14); L.events.push({ t:t0 + 1, k:'cacheRestart' }); }
+    else if (k === 'slow') { L.dbSlow = { t0, t1:t0 + 30, f:0.35 }; L.events.push({ t:t0 + 30, k:'n_slowEnd' }); }
+    else if (k === 'deploy') { L.deploy = { t:t0, err:0.6 }; L.policies.push('canary'); }
+    else if (k === 'outage') { L.zones = true; L.outage = { t:t0, dur:30 }; L.events.push({ t:t0, k:'zoneDown' }, { t:t0 + 30, k:'zoneUp' }); }
+  }
+  // the standby is drawn where the second replica sits: a board has one or the other
+  if (mode !== 'oncall' && !L.outage) L.slots = L.slots.filter(k => k !== 'stby'); else L.slots = L.slots.filter(k => k !== 'r1');
+  L.traffic = Array.from(tr, (v, i) => [i, Math.round(v)]);
+  if (th.includes('bots')) L.bots = Array.from(bt, (v, i) => [i, Math.round(v)]);
+  L.events.sort((a, b) => a.t - b.t);
+  const first = Math.min(...th.map(k => at[k]));
+  L.spike = { t:first, k:'cd_gen' };
+  // ★★★ = finish with at least the money you started with
+  // a zone outage always costs the seconds the failover takes: the ★★ bar sits a little lower
+  if (L.outage) L.goal = [0.8, 0.9];
+  L.moneyGoal = L.money - (L.outage && mode !== 'oncall' ? 300 : 0); // a standby plus an outage costs money even when played well
+  return L;
+}
+// a sensible engineer's build for a generated incident (balance tests: every daily must be winnable)
+function expertPlan(L){
+  const P = [], at = L.at, has = k => L.threats.includes(k), pk = Math.max(...L.traffic.map(x => x[1]));
+  const need = pk * (has('static') ? 0.55 : 1) * 1.5, lvl = need > 1500 ? 2 : 1, per = TYPES.server.cap[lvl];
+  const nS = Math.min(6, Math.max(2, Math.ceil(need / per))), first = Math.max(0, Math.min(...L.threats.map(k => at[k])) - 8);
+  P.push([0, 'backoff']);
+  for (let i = 2; i < nS; i++) P.push([first, 'build', 's' + i]);
+  // machines that are already serving are upgraded before Start (an upgrade reboots them); new ones while they boot
+  for (let i = 0; i < nS; i++) for (let u = 0; u < lvl; u++) P.push([i < 2 ? 0 : first, 'upgrade', 's' + i]);
+  P.push([0, 'upgrade', 'cache']);
+  if (has('writes')) P.push([Math.max(0, at.writes - 6), 'build', 'mq']);
+  if (has('bots')) P.push([Math.max(0, at.bots - 6), 'build', 'lim']);
+  if (has('static')) P.push([Math.max(0, at.static - 6), 'build', 'cdn']);
+  if (has('cold')) P.push([Math.max(0, at.cold - 6), 'build', 'r0']);
+  if (has('slow')) P.push([0, 'policy', 'breaker'], [Math.max(0, at.slow - 6), 'build', 'r0'], [at.slow, 'policy', 'degrade'], [at.slow + 30, 'policy', 'degrade']);
+  if (has('deploy')) P.push([0, 'policy', 'canary']);
+  if (has('outage')) { P.push([Math.max(0, at.outage - 12), 'build', 'stby'], [Math.max(0, at.outage - 12), 'upgrade', 'stby']);
+    for (const s of ['s1', 's3', 's5']) if (+s[1] >= nS) P.push([Math.max(0, at.outage - 10), 'build', s], [Math.max(0, at.outage - 10), 'upgrade', s]); }
+  return P;
+}
+function runGen(L, plan){
+  const S = newGame(L), todo = plan.map(p => ({ t:p[0], a:p[1], s:p[2] }));
+  const due = () => { for (const p of todo) if (!p.done && p.t <= S.t + 1e-9) { p.done = true; p.ok = act(S, p.a, p.s); } };
+  due(); start(S); while (!S.over) { due(); step(S); }
+  const g = grade(S); g.S = S; return g;
+}
+// on-call: the next shift keeps your machines, policies, money and perks
+const ONCALL_PAY = 500;
+const PERKS = ['cash', 'thrift', 'premium', 'server', 'policy', 'cache'];
+function oncallShift(prev, n, seed){
+  const L = genIncident(seed, { mode:'oncall', n, money: prev ? Math.max(0, prev.money) + ONCALL_PAY : 1600 });
+  if (prev) {
+    L.pre = {}; for (const k in prev.comps) if (!prev.comps[k].auto && (prev.comps[k].type !== 'standby' || L.slots.includes('stby'))) L.pre[k] = prev.comps[k].lvl; // rented autoscale servers go back
+    if (!L.pre.db) L.pre.db = 0;
+  }
+  L.moneyGoal = L.money;
+  const S = newGame(L);
+  if (prev) {
+    for (const k in S.comps) { const o = prev.comps[k]; if (o) S.comps[k].spent = 0; } // last shift's hardware is a sunk cost: removing it refunds nothing
+    for (const k of ['backoff', 'breaker', 'idem', 'autoscale', 'coalesce']) S[k] = !!prev[k];
+    S.perkUp = prev.perkUp || 1; S.perkRev = prev.perkRev || 1; S.perks = (prev.perks || []).slice();
+  } else S.perks = [];
+  S.shift = n;
+  return S;
+}
+function perkChoices(seed, S){
+  const r = mulberry(seed ^ 0x5bd1e995), pool = PERKS.filter(k => k !== 'policy' || ['backoff', 'breaker', 'coalesce', 'autoscale'].some(p => !S[p])), out = [];
+  while (out.length < 3 && pool.length) out.push(pool.splice(Math.floor(r() * pool.length), 1)[0]);
+  return out;
+}
+// applies a perk to the shift that is about to start (S has not started yet)
+function applyPerk(S, k, seed){
+  S.perks.push(k);
+  if (k === 'cash') S.money += 700;
+  else if (k === 'thrift') S.perkUp = (S.perkUp || 1) * 0.8;
+  else if (k === 'premium') S.perkRev = (S.perkRev || 1) * 1.15;
+  else if (k === 'server') { const s = SERVERS.find(x => !S.comps[x]); if (s) { const c = newComp('server', s, 1, false); S.comps[s] = c; } else { const u = SERVERS.find(x => S.comps[x].lvl < 2); if (u) S.comps[u].lvl++; } }
+  else if (k === 'policy') { const r = mulberry(seed), left = ['backoff', 'breaker', 'coalesce', 'autoscale'].filter(p => !S[p]); if (left.length) { const p = left[Math.floor(r() * left.length)]; S[p] = true; return p; } }
+  else if (k === 'cache') { const c = S.comps.cache; if (!c) { S.comps.cache = newComp('cache', 'cache', 1, false); S.comps.cache.h = TYPES.cache.hit[1]; } else if (c.lvl < 2) { c.lvl++; c.h = TYPES.cache.hit[c.lvl]; } else S.money += 300; }
+  return null;
+}
+// challenges: the same incident under a harder rule. Cleared at ★★
+const CHALLENGES = { budget:{ money:0.5 }, crowd:{ crowd:1.3 }, nocache:{ nocache:true } };
+function challengeLevel(id, ch){
+  const L0 = LEVEL(id), L = { ...L0, ch };
+  if (ch === 'budget') L.money = Math.round(L0.money * 0.5);
+  if (ch === 'crowd') L.crowd = 1.3;
+  if (ch === 'nocache') { L.slots = (L0.slots || SLOTS.filter(k => !NEW8.includes(k))).filter(k => k !== 'cache'); L.pre = { ...L0.pre }; delete L.pre.cache; }
+  return L;
+}
+// which challenges each incident offers: only rules that break the usual plan AND that a known plan still clears (checked by tests)
+const CH_PLANS = {
+  lunch:{ crowd:[[0,'build','lb'],[0,'build','s1'],[0,'build','s2'],[20,'build','s3']] },
+  reg:{ crowd:[[0,'build','mq'],[0,'build','cache'],[0,'backoff'],[25,'build','s2'],[25,'build','s3'],[25,'build','s4'],[25,'build','s5'],[25,'upgrade','s0'],[25,'upgrade','s1'],[25,'upgrade','s2'],[25,'upgrade','s3'],[24,'upgrade','s0']], nocache:[[0,'build','mq'],[0,'backoff'],[25,'build','s2'],[25,'build','s3'],[25,'build','s4'],[25,'build','s5'],[25,'upgrade','s0'],[25,'upgrade','s1'],[25,'upgrade','s2'],[25,'upgrade','s3'],[0,'upgrade','db'],[24,'upgrade','db']] },
+  ticket:{ crowd:[[0,'build','lim'],[0,'build','mq'],[0,'build','s2'],[0,'build','s3'],[0,'upgrade','s0'],[0,'upgrade','s1'],[0,'upgrade','s2'],[0,'upgrade','s3'],[24,'upgrade','s0']], nocache:[[0,'build','lim'],[0,'build','mq'],[0,'build','s2'],[0,'build','s3'],[0,'upgrade','s0'],[0,'upgrade','s1'],[0,'upgrade','s2'],[0,'upgrade','s3'],[0,'upgrade','db'],[0,'upgrade','db']] },
+  ddos:{ budget:[[0,'build','lim'],[0,'upgrade','lim'],[0,'build','s2'],[0,'build','s3'],[0,'build','s4'],[0,'build','s5'],[0,'upgrade','db'],[86,'upgrade','s0'],[88,'upgrade','s1'],[90,'upgrade','s2'],[92,'upgrade','s3'],[24,'build','r0']], crowd:[[0,'build','lim'],[0,'upgrade','lim'],[0,'build','s2'],[0,'build','s3'],[0,'build','s4'],[0,'build','s5'],[0,'upgrade','db'],[86,'upgrade','s0'],[88,'upgrade','s1'],[90,'upgrade','s2'],[92,'upgrade','s3'],[24,'upgrade','s3']] },
+  exam:{ nocache:[[25,'build','cdn'],[25,'build','s2'],[25,'build','s3'],[25,'upgrade','s0'],[0,'upgrade','db']] },
+  slowdb:{ crowd:[[0,'build','r0'],[25,'policy','degrade'],[85,'policy','degrade'],[19,'upgrade','s0']] },
+  deploy:{ nocache:[[0,'policy','canary'],[0,'upgrade','db']] },
+  merch:{ crowd:[[0,'build','mq'],[0,'policy','autoscale'],[0,'upgrade','s0'],[0,'upgrade','s1'],[0,'build','cdn']], nocache:[[0,'build','mq'],[0,'policy','autoscale'],[0,'upgrade','s0'],[0,'upgrade','s1'],[0,'upgrade','db']] },
+  stale:{ crowd:[[14,'build','r1'],[15,'policy','ttl'],[15,'policy','ryw'],[15,'policy','coalesce'],[14,'upgrade','db']], nocache:[[14,'build','r1'],[15,'policy','ttl'],[15,'policy','ryw'],[15,'policy','coalesce'],[0,'upgrade','db']] },
+  zone:{ crowd:[[22,'build','stby'],[22,'upgrade','stby'],[25,'build','s3'],[25,'upgrade','s3'],[29,'upgrade','stby']] },
+};
+const CH_OK = Object.fromEntries(Object.entries(CH_PLANS).map(([k, v]) => [k, Object.keys(v)]));
+
 // ---- player actions ----
 const slotAllowed = (S, slot) => S.level.slots ? S.level.slots.includes(slot) : !NEW8.includes(slot);
 function canBuild(S, slot){ return !S.comps[slot] && slotAllowed(S, slot) && !(S.zoneDown && zoneOf(slot) === 'A') && !(slot === 'db2' && S.started) && afford(S, TYPES[SLOT_TYPE[slot]].price[0]); }
@@ -719,7 +898,7 @@ function refund(S, slot){ return S.comps[slot] && !S.started ? S.comps[slot].spe
 function buyBackoff(S){ return buyPolicy(S, 'backoff'); }
 const policyOn = (S, k) => !!S[k];
 function canPolicy(S, k){
-  if (k === 'degrade' || k === 'ttl') return true;
+  if (k === 'degrade' || k === 'ttl' || k === 'jobprio') return true;
   if (k === 'shardkey') return !S.started;                      // re-sharding live data is a migration, not a switch
   if (S[k]) return false;
   if (k === 'canary' && S.deployed) return false;              // the strategy is chosen before the deploy starts
@@ -727,6 +906,7 @@ function canPolicy(S, k){
 }
 function buyPolicy(S, k){
   if (k === 'degrade') { S.degrade = !S.degrade; logE(S, S.degrade ? 'degradeOn' : 'degradeOff'); return true; }
+  if (k === 'jobprio') { S.jobprio = !S.jobprio; if (S.started) logE(S, S.jobprio ? 'prioOn' : 'prioOff'); return true; }
   if (k === 'shardkey' || k === 'ttl') {
     if (!canPolicy(S, k)) return false; S[k] = !S[k];
     if (k === 'ttl') { const ca = S.comps.cache; if (ca && !S.started && ca.h > 0) ca.h = TYPES.cache.hit[ca.lvl] * (S.ttl ? TTL_SHORT_HIT : 1); if (S.started) logE(S, S.ttl ? 'ttlShort' : 'ttlLong'); }
@@ -763,6 +943,7 @@ function distributeFails(S, att, legitIn){
   return F;
 }
 
+const qcostJob = L => 0.5 + 0.5 * (L.lock || 0); // job pieces are stored as queued writes (cost qcost each)
 function serveQueue(c, cap){ // proportional service of lr/lw/b, returns served amounts
   const q = c.q, qt = q.lr + q.lw + q.b, sf = qt > 0 ? Math.min(1, cap / qt) : 0;
   const s = { lr:q.lr * sf, lw:q.lw * sf, b:q.b * sf }; q.lr -= s.lr; q.lw -= s.lw; q.b -= s.b; return s;
@@ -774,7 +955,7 @@ function step(S){
   const flows = S.flows = {}; S.drops = {};
   const fl = (k, l, b) => { if (l > 1e-9 || b > 1e-9) { const f = flows[k] || (flows[k] = [0,0]); f[0] += l / dt; f[1] += b / dt; } };
   const fail = (amt, stage, slot) => failAt(S, amt, stage, slot);
-  let succ = 0; const paths = { hit:0, rDb:0, rRep:0, wMq:0, wDb:0, cdn:0, st:0 };
+  let succ = 0; const paths = { hit:0, rDb:0, rRep:0, wMq:0, wDb:0, cdn:0, st:0, rg:0 };
   const success = (amt, p) => { if (amt > 0) { succ += amt; paths[p] += amt; } };
 
   // scripted events
@@ -807,7 +988,7 @@ function step(S){
   // arrivals
   let lam, w, botR, lock, botDb = L.botDb;
   if (S.sb) { const sb = S.sb, m = sb.spike > 0 ? 5 : 1; if (sb.spike > 0) sb.spike -= dt; lam = sb.rps * (1 - sb.bot) * m * (1 + noiseAt(S, t)); botR = sb.rps * sb.bot * m; w = sb.write; lock = sb.lock ? 1 : 0; }
-  else { lam = Math.max(0, kf(S.traffic, t) * (1 + noiseAt(S, t))); botR = kf(L.bots, t); w = L.write; lock = L.lock; }
+  else { const cr = L.crowd || 1; lam = Math.max(0, kf(S.traffic, t) * cr * (1 + noiseAt(S, t))); botR = kf(L.bots, t) * cr; w = L.writeKf ? kf(L.writeKf, t) : L.write; lock = L.lock; }
   const ring = S.retry[S.tick % RING], att = new Float64Array(MAXATT + 1);
   att[0] = lam * dt; for (let k = 1; k <= MAXATT; k++) { att[k] = ring[k]; ring[k] = 0; }
   let legitIn = 0; for (let k = 0; k <= MAXATT; k++) legitIn += att[k];
@@ -826,6 +1007,18 @@ function step(S){
       fl('inet>cdn', got, 0); success(hit, 'cdn'); S.tot.cdn += hit; lr -= hit; stLeft -= hit;
       cdn.inR = got / dt; cdn.util = got / cap; cdn.hits = hit / dt; Wcdn = T.base; cdn.W = Wcdn;
     }
+  }
+  // v9 global launch: GeoDNS answers overseas users with the address of the nearby region. Reads are served there;
+  // writes still cross the ocean to the one primary database (a single writer keeps the data consistent)
+  let farHome = 0, Wrg = 0;
+  if (L.geo) {
+    const fF = S.farF = kf(L.geo.far, t), rg = C.rg, fr = lr * fF;
+    if (rg) { rg.inR = 0; rg.util = 0; rg.over = false; rg.W = 0; }
+    if (S.geodns && rg && rg.state === 'up' && fr > 0) {
+      const T = TYPES.region, capR = T.cap[rg.lvl], cap = capR * dt, sF = lr > 1e-12 ? stLeft / lr : 0, got = Math.min(fr, cap);
+      fl('inet>rg', fr, 0); success(got, 'rg'); if (fr > got) fail(fr - got, 'region', 'rg');
+      lr -= fr; stLeft -= fr * sF; rg.inR = fr / dt; rg.util = fr / cap; rg.over = fr > cap * 1.02; Wrg = stageW(T.base, Math.min(rg.inR, capR * 0.99), capR); rg.W = Wrg;
+    } else { farHome = fF; if (rg && !S.geodns) S.stat.noGeoT += dt; }
   }
   const stFrac = lr > 1e-12 ? stLeft / lr : 0; // static reads still heading for the web servers
   // edge: rate limiter (fails open when down)
@@ -859,6 +1052,20 @@ function step(S){
   } else if (srvs.length && C[srvs[0]].state === 'up') targets = [srvs[0]];
   if (S.zoneDown) { const capB = srvs.filter(s => C[s].state === 'up').reduce((a, s) => a + TYPES.server.cap[C[s].lvl], 0); if (capB < 0.9 * lam) S.stat.zoneShortT += dt; if (C.db.state !== 'up') S.stat.dbDarkT += dt; }
   if (!targets.length && lr + lw + b > 0) { fail(lr + lw, 'noServer', lb ? 'lb' : (srvs[0] || src)); lr = lw = b = 0; }
+  // v9 live chat: every viewer holds an open WebSocket on one server. Viewers who find no free connection cannot chat at all
+  if (L.ws) {
+    const U = kf(L.ws.users, t) * (L.crowd || 1), capC = targets.reduce((a, s) => a + CONN[C[s].lvl], 0);
+    S.wsU = U; S.wsCap = capC;
+    for (const s of srvs) C[s].conn = targets.includes(s) && capC > 0 ? Math.min(CONN[C[s].lvl], U * CONN[C[s].lvl] / capC) : 0;
+    if (capC > 0 && U > capC && lr + lw > 0) { const rej = 1 - capC / U; fail((lr + lw) * rej, 'conn', lb ? 'lb' : targets[0]); lr *= 1 - rej; lw *= 1 - rej; b *= 1 - rej; S.stat.connT += dt; }
+  }
+  // v9 batch job without workers: the cron job runs on the web servers. At normal priority it takes its share of every CPU;
+  // as a low-priority job it only gets what users leave over
+  const J = L.job, jobOn = J && t >= J.t0 && S.jobDone < J.units, viaWk = jobOn && C.wk && C.wk.state === 'up' && C.mq && C.mq.state === 'up';
+  // the job stores every piece in the database: while the DB is down nothing can finish
+  const jobDbUp = !!(C.db && C.db.state === 'up'), jobNeed = jobOn && jobDbUp ? Math.min(J.units - S.jobDone, J.units / (J.due - J.t0) * dt) : 0;
+  let jobK = 1, jobWeb = 0;
+  if (jobOn && !viaWk && !S.jobprio && targets.length) { const capT = targets.reduce((a, s) => a + TYPES.server.cap[C[s].lvl], 0) * dt; jobWeb = Math.min(jobNeed * JOB_WEB, 0.9 * capT); jobK = Math.max(0.1, 1 - jobWeb / capT); S.stat.jobSrvT += dt; }
   const capSum = targets.reduce((a, s) => a + TYPES.server.cap[C[s].lvl], 0);
   // connections each request needs = (share that waits on the DB) × (how long the DB takes): Little's law
   const brkOpen = S.breaker && S.brk === 'open', needConn = brkOpen ? 0 : S.dbFp * S.dbWp;
@@ -866,10 +1073,10 @@ function step(S){
   // web servers
   let oLR = 0, oLW = 0, oB = 0, wSrv = 0, wSrvN = 0, tmoW = 0; const sOut = {};
   for (const s of srvs) {
-    const c = C[s], T = TYPES.server, capN = T.cap[c.lvl], capW = capN / (1 - cut);
+    const c = C[s], T = TYPES.server, capN = T.cap[c.lvl] * jobK, capW = capN / (1 - cut);
     const capP = needConn > 1e-9 ? POOL[c.lvl] / needConn : Infinity, capR = Math.min(capW, capP), cap = capR * dt;
     c.poolLim = capP < capW; c.poolUse = Math.min(POOL[c.lvl], (c.inR || 0) * needConn);
-    const sh = targets.includes(s) ? capN / capSum : 0, iL = lr * sh, iW = lw * sh, iB = b * sh;
+    const sh = targets.includes(s) ? T.cap[c.lvl] / capSum : 0, iL = lr * sh, iW = lw * sh, iB = b * sh;
     sOut[s] = 0;
     if (sh > 0) fl(src + '>' + s, iL + iW, iB);
     if (c.state !== 'up') { c.inR = 0; c.util = 0; c.over = false; c.W = 0; c.qLen = 0; continue; }
@@ -891,6 +1098,34 @@ function step(S){
   { const st = oLR * stFrac; if (st > 0) { success(st, 'st'); oLR -= st; } }
   const srvOut = oLR + oLW;
   const fanout = (to, l, bb) => { if (l + bb <= 1e-12 || outTot <= 0) return; for (const s of srvs) { const f = sOut[s] / outTot; if (f > 0) fl(s + '>' + to, l * f, bb * f); } };
+  // v9 live chat: a message reaches only the viewers connected to the same server, unless a broker copies it to every server
+  if (L.ws) {
+    const nUp = targets.length, ps = C.ps; let dl = 1;
+    if (ps) { ps.inR = 0; ps.util = 0; ps.over = false; ps.W = 0; }
+    if (ps && ps.state === 'up' && oLW > 0) {
+      const T = TYPES.broker, capR = T.cap[ps.lvl], load = oLW * Math.max(1, nUp) / dt;
+      fanout('ps', oLW, 0); ps.inR = load; ps.util = load / capR; ps.over = load > capR * 1.02; ps.W = stageW(T.base, Math.min(load, capR * 0.99), capR);
+      if (load > capR) dl = capR / load;
+    } else if (nUp > 1) dl = 1 / nUp;
+    S.wsDl = dl;
+    if (dl < 1 && oLW > 0) { const lost = oLW * (1 - dl); fail(lost, ps && ps.state === 'up' ? 'broker' : 'fanout', ps && ps.state === 'up' ? 'ps' : null); oLW -= lost; }
+  }
+  // v9 batch job progress: workers pull pieces from the queue; without them the web servers do it
+  if (jobOn) {
+    let done = 0; const wk = C.wk;
+    if (viaWk) {
+      const T = TYPES.worker, capR = T.cap[wk.lvl]; done = jobDbUp ? Math.min(J.units - S.jobDone, capR * dt) : 0;
+      fl('mq>wk', done, 0); fl('wk>db', done, 0); wk.inR = done / dt; wk.util = done / (capR * dt); wk.W = T.base; if (!jobDbUp) wk.util = 0;
+    } else {
+      if (wk) { wk.inR = 0; wk.util = 0; wk.W = 0; }
+      if (S.jobprio) { const spare = srvs.reduce((a, s) => a + (C[s].state === 'up' ? Math.max(0, TYPES.server.cap[C[s].lvl] * dt - (C[s].inR || 0) * dt) : 0), 0); done = Math.min(J.units - S.jobDone, jobNeed * 1.5, spare / JOB_WEB); } // low priority may run up to 1.5× the pace when users leave room (the job's own concurrency limit)
+      else done = jobWeb / JOB_WEB;
+    }
+    S.jobDone += done; S.jobRate = done / dt;
+    if (done > 0) S.jobDb = (S.jobDb || 0) + done * JOB_DB / qcostJob(L);
+    if (S.jobDone >= J.units - 1e-6 && S.jobDoneT == null) { S.jobDoneT = t; const k = t > J.due + 1e-9 ? 'jobDoneLate' : 'jobDone'; logE(S, k); page(S, k); }
+  } else if (C.wk) { C.wk.inR = 0; C.wk.util = 0; C.wk.W = 0; S.jobRate = 0; }
+  if (J && t >= J.due && S.jobDoneT == null && S.jobLateT == null) { S.jobLateT = t; logE(S, 'jobLate'); page(S, 'jobLate'); }
 
   // cache (bots bust it: random query strings never hit)
   const ca = C.cache, fr = freshOn(S, t); let mR = oLR, Wc = 0, coal = 0, cPass = 1; const bDb0 = oB * (S.sb ? 0.5 : botDb);
@@ -1003,6 +1238,7 @@ function step(S){
     P.inR = inU / dt; P.util = inU / cap; P.qLen = qA;
     P.W = Math.min(T.timeout, stageW(T.base, P.inR, capR) + qA / capR); P.over = inU > cap && R > 0.5 * maxU;
   };
+  if (S.jobDb > 0 && C.db.state === 'up') { C.db.q.qw += S.jobDb; S.jobDb = 0; } // the job's writes wait their turn on the primary
   if (d2) { primary('db', ...pIn.db, ks('db')); primary('db2', ...pIn.db2, ks('db2')); }
   else primary('db', pIn.db[0], pIn.db[1], pIn.db[2], 1);
   // the many requests that waited on one coalesced fetch get the answer when it lands
@@ -1042,11 +1278,18 @@ function step(S){
     if (c.heat >= TYPES[c.type].crashAfter) crash(S, k, 'overload');
   }
 
+  // v9 global: overseas page loads served from home need several slow round trips; some of those users give up and leave
+  if (farHome > 0 && succ > 0) {
+    const home = succ - paths.cdn - paths.rg - paths.wMq - paths.wDb, ab = Math.max(0, home) * farHome * (cdn && cdn.state === 'up' ? FAR_TRIPS_CDN : FAR_TRIPS);
+    if (ab > 0) { succ -= ab; S.tot.lost += ab; S.stat.far += ab; S.failBy.far = (S.failBy.far || 0) + ab; acc.fail += ab; if (!S.sb) { const pen = ab * L.rev * PENALTY; S.money -= pen; S.tot.penalty += pen; } }
+  }
   // money
   S.tot.success += succ;
   if (!S.sb) {
     let up = 0; for (const k in C) up += TYPES[C[k].type].upkeep[C[k].lvl] * (C[k].auto ? AUTO_RATE : 1);
-    const rev = L.rev * (S.degrade ? 1 - (L.cutRev || 0.15) : 1);
+    if (S.perkUp) up *= S.perkUp;
+    if (S.shift > 1) up *= 1 + 0.12 * (S.shift - 1); // on-call: later shifts run on pricier hardware and longer hours
+    const rev = L.rev * (S.degrade ? 1 - (L.cutRev || 0.15) : 1) * (S.perkRev || 1);
     S.upkeepNow = up; S.money += succ * rev - up * dt; S.tot.revenue += succ * rev; S.tot.upkeep += up * dt;
     // a timed-out order may already have been saved; the user's retry then books it twice unless requests carry an idempotency key
     if (L.dupCost && !S.idem && tmoW > 0) { const d = tmoW * 0.3 * PRETRY; S.dupes += d; S.money -= d * L.dupCost; S.tot.dupeCost += d * L.dupCost; }
@@ -1057,7 +1300,7 @@ function step(S){
 
   // latency
   const E = (lim && lim.state === 'up' ? lim.W : 0) + (lb && lb.state === 'up' ? lb.W : 0);
-  const P = { hit:E + Wsrv + Wc, rDb:E + Wsrv + Wc + Wpri, rRep:E + Wsrv + Wc + Wrep, wMq:E + Wsrv + Wmq, wDb:E + Wsrv + Wpri, cdn:Wcdn, st:E + Wsrv };
+  const P = { hit:E + Wsrv + Wc, rDb:E + Wsrv + Wc + Wpri, rRep:E + Wsrv + Wc + Wrep, wMq:E + Wsrv + Wmq, wDb:E + Wsrv + Wpri, cdn:Wcdn, st:E + Wsrv, rg:Wrg };
   let n = 0, sum = 0, worst = 0;
   for (const k in paths) { n += paths[k]; sum += paths[k] * P[k]; }
   for (const k in paths) if (paths[k] >= 0.01 * n && n > 0) worst = Math.max(worst, P[k]);
@@ -1096,13 +1339,15 @@ function servedOf(S){
   const by = S.level.gradeBy, ok = S.tot.success - (by === 'fresh' ? S.tot.staleC + S.tot.staleR : 0), b = by === 'req' ? S.tot.fails : S.tot.lost;
   return S.tot.success + b > 0 ? ok / (S.tot.success + b) : 1;
 }
+const jobLate = S => !!S.level.job && (S.jobDoneT == null || S.jobDoneT > S.level.job.due + 1e-9);
 function grade(S){
   const L = S.level, served = servedOf(S);
   let stars = 0;
   if (S.over !== 'bankrupt') { if (served >= L.goal[0]) stars = 1; if (served >= L.goal[1]) stars = 2; if (stars === 2 && S.money >= L.moneyGoal) stars = 3; }
+  if (jobLate(S) && stars > 1) stars = 1; // the bank deadline was missed: the night was not a success
   // SLO = the ★★ goal. The error budget is the failure it allows; 100% means the budget is gone
   const budget = L.goal[1] < 1 ? (1 - served) / (1 - L.goal[1]) : 0, stale = S.tot.success > 0 ? (S.tot.staleC + S.tot.staleR) / S.tot.success : 0;
-  return { served, stars, money:S.money, lost:S.tot.lost, peak:S.peak, worstP99:S.worstP99, slaSec:S.slaSec, crashes:S.tot.crashes, result:S.over, budget, stale };
+  return { job: L.job ? Math.min(1, S.jobDone / L.job.units) : null, served, stars, money:S.money, lost:S.tot.lost, peak:S.peak, worstP99:S.worstP99, slaSec:S.slaSec, crashes:S.tot.crashes, result:S.over, budget, stale };
 }
 
 // put root causes first (after 'bankrupt', which is always the headline when it happens)
@@ -1120,7 +1365,7 @@ function diagnose(S){
   if (S.over === 'bankrupt') out.push('bankrupt');
   const total = Object.values(fb).reduce((a, b) => a + b, 0);
   const staleBad = L.fresh && S.tot.success > 0 && (S.tot.staleC + S.tot.staleR) / S.tot.success > 0.015;
-  if (total < 0.005 * Math.max(1, S.tot.newUsers) && !staleBad) { if (!out.length) out.push('clean'); return out; }
+  if (total < 0.005 * Math.max(1, S.tot.newUsers) && !staleBad && !jobLate(S)) { if (!out.length) out.push('clean'); return out; }
   const botShareSrv = st.srvAll > 0 ? st.srvB / st.srvAll : 0, botShareDb = st.dbAll > 0 ? st.dbB / st.dbAll : 0;
   const stages = Object.entries(fb).sort((a, b) => b[1] - a[1]);
   for (const [k, amt] of stages) {
@@ -1133,6 +1378,11 @@ function diagnose(S){
     else if (k === 'db_write') c = st.zoneDb > 0.5 * amt && !S.stat.failovers ? 'zoneDb' : L.hot ? (!S.comps.db2 ? 'needShard' : !S.shardkey ? 'hotKey' : 'shardLate') : (L.lock > 0 || (S.sb && S.sb.lock)) ? 'lock' : (L.dbSlow ? 'slowQuery' : 'dbWrites');
     else if (k === 'bug') { if (S.canary) continue; c = 'bug'; } // a canary that caught the bug did its job
     else if (k === 'breaker') c = 'breakerFast';
+    else if (k === 'conn') c = 'conn';
+    else if (k === 'fanout') c = S.comps.ps ? 'brokerDown' : 'noBroker';
+    else if (k === 'broker') c = 'brokerCap';
+    else if (k === 'far') c = S.comps.rg && !S.geodns ? 'noGeo' : 'far';
+    else if (k === 'region') c = 'regionCap';
     else c = 'servers';
     if ((c === 'servers' || c === 'noLB') && st.poolFail > 0.4 * amt) c = S.sb || (L.policies || []).includes('breaker') ? 'pool' : 'poolDb';
     if ((c === 'servers' || c === 'noLB') && st.zoneSrv > 0.5 * amt) c = 'zoneSrv';
@@ -1161,6 +1411,15 @@ function diagnose(S){
     if (S.ttl && (fb.db_read || 0) > 0.02 * Math.max(1, S.tot.newUsers)) pre.push('ttlLoad'); // a short TTL sends more reads to the DB
     lead(out, pre);
   }
+  // chat: messages that missed viewers on other servers set off the retry storm: that is the root cause
+  if (L.ws && (fb.fanout || 0) > 0.05 * total) lead(out, [S.comps.ps ? 'brokerDown' : 'noBroker'], true);
+  if (L.job && !out.includes('clean')) { const pre = [];
+    if (S.comps.wk && !S.comps.mq) pre.push('workerNoQueue');
+    if (S.stat.jobSrvT > 5 && (fb.server || 0) + (fb.noServer || 0) > 0.02 * Math.max(1, S.tot.newUsers)) pre.push('jobOnWeb');
+    if (S.comps.db && S.comps.db.crashes > 0 && S.comps.wk && S.jobDoneT != null) pre.push('jobDb');
+    if (jobLate(S)) pre.push('jobLate');
+    lead(out, pre, pre.includes('jobOnWeb') || pre.includes('jobDb')); }
+  if (jobLate(S) && out[0] === 'clean') out[0] = 'jobLate';
   const bi = out.indexOf('bug'); if (bi > 0) { out.splice(bi, 1); out.splice(out[0] === 'bankrupt' ? 1 : 0, 0, 'bug'); } // the root cause first
   if (!out.length) out.push('clean');
   return out.slice(0, 3);
@@ -1198,11 +1457,14 @@ const PLANS = {
   shard: [[0,'policy','shardkey'],[0,'build','db2'],[0,'upgrade','db2'],[0,'upgrade','db2']],
   stale: [[14,'build','r1'],[15,'policy','ttl'],[15,'policy','ryw'],[15,'policy','coalesce']],
   zone: [[22,'build','stby'],[22,'upgrade','stby'],[25,'build','s3'],[25,'upgrade','s3']],
+  chat: [[25,'build','ps'],[25,'build','s1'],[25,'build','s2'],[25,'build','s3'],[25,'upgrade','s1'],[25,'upgrade','s2'],[25,'upgrade','s3']],
+  batch: [[15,'build','mq'],[15,'build','wk'],[15,'upgrade','wk']],
+  global: [[0,'build','cdn'],[0,'build','rg'],[0,'policy','geodns']],
   ddos: [[0,'build','lim'],[0,'upgrade','lim'],[0,'build','s2'],[0,'build','s3'],[0,'build','s4'],[0,'build','s5'],[0,'upgrade','db'],
         [86,'upgrade','s0'],[88,'upgrade','s1'],[90,'upgrade','s2'],[92,'upgrade','s3']],
 };
 // shortcuts a beginner tries first: they must NOT reach ★★
-const SHORTCUTS = { lunch: [[0,'upgrade','s0']] };
+const SHORTCUTS = { lunch: [[0,'upgrade','s0']], batch: [[0,'build','s3']] };
 
 function inSystem(S){
   let q = 0; for (const k in S.comps) { const c = S.comps[k]; if (c.type === 'server') q += c.q.lr + c.q.lw; if (isPrim(c)) q += c.q.lr + c.q.lw; if (c.type === 'replica') q += c.q.lr; }
@@ -1273,7 +1535,36 @@ function runTests(){
     STAIRS.shard = [[], [[0,'build','db2']], [[0,'policy','shardkey'],[0,'build','db2'],[0,'upgrade','db2'],[0,'upgrade','db2'],[0,'build','s4']], PLANS.shard];
     STAIRS.stale = [[], [[0,'policy','coalesce']], [[0,'policy','ttl'],[0,'policy','ryw'],[0,'upgrade','db']], PLANS.stale];
     STAIRS.zone = [[], [[0,'build','stby'],[0,'upgrade','stby']], [[0,'build','stby'],[0,'upgrade','stby'],[0,'build','s3'],[0,'upgrade','s3']], PLANS.zone];
+    STAIRS.chat = [[], [[0,'upgrade','s0']], [[0,'build','ps'],[0,'upgrade','s0'],[0,'build','s1'],[0,'upgrade','s1'],[0,'upgrade','s1']], PLANS.chat];
+    STAIRS.batch = [[], [[0,'policy','jobprio']], [[0,'build','mq'],[0,'build','wk'],[0,'upgrade','wk'],[0,'upgrade','db']], PLANS.batch];
+    STAIRS.global = [[], [[0,'build','cdn']], [[0,'build','rg'],[0,'upgrade','rg'],[0,'policy','geodns']], PLANS.global];
     for (const id in STAIRS) { const st = STAIRS[id].map(p => runPlan(id, p).stars); ok(`Balance ${id}: stars climb 0 → 1 → 2 → 3 (${st.join(',')})`, st.join() === '0,1,2,3'); }
+    // v9 mechanics do what their cards say
+    { const run = (plan, sec) => { const S = newGame('chat'); for (const p of plan) act(S, p[1], p[2]); start(S); for (let i = 0; i < sec * 10; i++) step(S); return S; };
+      const one = run([[0,'upgrade','s0'],[0,'upgrade','s0']], 45), three = run([[0,'build','s1'],[0,'build','s2']], 33), pub = run([[0,'build','ps'],[0,'build','s1'],[0,'build','s2']], 33);
+      ok('Chat: with one server every message reaches every viewer', Math.abs(one.wsDl - 1) < 1e-9, one.wsDl);
+      ok('Chat: three servers without a broker deliver each message to only 1/3 of viewers', Math.abs(three.wsDl - 1 / 3) < 1e-9, three.wsDl.toFixed(3));
+      ok('Chat: a pub/sub broker delivers to every server', Math.abs(pub.wsDl - 1) < 1e-9, pub.wsDl);
+      ok('Chat: viewers beyond the open-connection limit cannot chat', one.wsU > one.wsCap && (one.failBy.conn || 0) > 0, Math.round(one.wsU) + ' > ' + one.wsCap); }
+    { const run = plan => { const S = newGame('batch'); for (const p of plan) act(S, p[1], p[2]); start(S); while (!S.over) step(S); return S; };
+      const web = run([]), low = run([[0,'policy','jobprio']]), wkNoQ = run([[0,'build','wk'],[0,'upgrade','wk']]), wk = run([[0,'build','mq'],[0,'build','wk'],[0,'upgrade','wk']]);
+      ok('Batch: a normal-priority job on the web servers takes capacity from users', (web.failBy.server || 0) + (web.failBy.noServer || 0) > 1000);
+      ok('Batch: a low-priority job leaves users alone but only uses spare capacity (late)', servedOf(low) > 0.99 && jobLate(low));
+      ok('Batch: workers need the queue to receive job pieces', wkNoQ.jobDone < 1 || jobLate(wkNoQ));
+      ok('Batch: queue + Medium worker finish the job before the deadline without hurting users', !jobLate(wk) && servedOf(wk) > 0.99, wk.jobDoneT); }
+    { const run = plan => { const S = newGame('global'); for (const p of plan) act(S, p[1], p[2]); start(S); while (!S.over) step(S); return S; };
+      const noGeo = run([[0,'build','rg'],[0,'upgrade','rg']]), cdn = run([[0,'build','cdn']]), none = run([]);
+      ok('Global: without GeoDNS the region gets no users', noGeo.comps.rg.inR === 0 && (noGeo.stat.far || 0) > 0);
+      ok('Global: a CDN halves the overseas users who give up', cdn.stat.far < none.stat.far * 0.6, Math.round(cdn.stat.far) + ' vs ' + Math.round(none.stat.far)); }
+    // v9 review regressions
+    { const S = newGame('batch'); act(S, 'remove', 's1'); act(S, 'remove', 's2'); start(S); while (S.t < 40) step(S);
+      ok('Batch: a normal-priority job on one server cannot go faster than that server', S.jobDone <= TYPES.server.cap[S.comps.s0.lvl] * 0.9 * (S.t - S.level.job.t0) / JOB_WEB + 1, Math.round(S.jobDone));
+      const S2 = newGame('batch'); act(S2, 'build', 'mq'); act(S2, 'build', 'wk'); start(S2); while (S2.t < 30) step(S2); S2.comps.db.state = 'down'; S2.comps.db.timer = 50; const d0 = S2.jobDone; for (let i = 0; i < 50; i++) step(S2);
+      ok('Batch: the job makes no progress while the database is down', Math.abs(S2.jobDone - d0) < 1e-6, (S2.jobDone - d0).toFixed(1)); }
+    { const p = newGame(genIncident(4242, { mode:'oncall', n:1 })); for (const s of ['s1', 's2']) act(p, 'build', s); start(p); p.comps.s2.auto = true; while (!p.over) step(p);
+      const nx = oncallShift(p, 2, 777); const m0 = nx.money; act(nx, 'remove', 's1');
+      ok('On-call: removing last shift\'s hardware refunds nothing', nx.money === m0, nx.money - m0);
+      ok('On-call: rented autoscale servers are not carried into the next shift', !nx.comps.s2); }
   }
   { // the new mechanics do what their cards say
     const mk = (pol) => { const S = newGame('slowdb'); if (pol) buyPolicy(S, 'breaker'); start(S); for (let i = 0; i < 450; i++) step(S); return S; };
@@ -1312,6 +1603,7 @@ function runTests(){
     { const S = runPlan('zone', PLANS.zone).S; ok('After the outage the old primary comes back as the new standby', S.comps.stby.state === 'up' && S.comps.stby.type === 'standby' && S.comps.db.zone === 'B'); }
     { const g = runPlan('stale', []); ok('Fresh grading: a stale answer counts against you', g.served < 0.85 && g.S.tot.staleC > 0); }
   }
+  { const g = runPlan('batch', [[0,'upgrade','s0']]); ok(`Balance batch: upgrading one server is not enough (${g.stars}★)`, g.stars < 2); }
   for (const id in SHORTCUTS) { const g = runPlan(id, SHORTCUTS[id]); ok(`Balance ${id}: the one-click shortcut is not enough (${(g.served * 100).toFixed(1)}%, ${g.stars}★)`, g.stars < 2); }
   { const S = newGame('lunch'); ok('Tutorial hides advanced slots (no limiter/queue in 01)', !canBuild(S, 'lim') && !canBuild(S, 'mq') && canBuild(S, 'lb')); }
   for (const L of LEVELS) {
@@ -1320,12 +1612,32 @@ function runTests(){
     ok(`Balance ${L.id}: doing nothing fails (${(d.served * 100).toFixed(1)}%, ${d.stars}★)`, d.stars === 0);
     ok(`Balance ${L.id}: a good plan clears ≥2★ (${(p.served * 100).toFixed(1)}%, $${Math.round(p.money)}, ${p.stars}★)`, p.stars >= 2 && !p.failedActs.length, p.failedActs.join(','));
   }
+  // v9: generated incidents
+  { const a = JSON.stringify(genIncident(20261230)), b = JSON.stringify(genIncident(20261230)), c = JSON.stringify(genIncident(20261231));
+    ok('Daily: the same seed always gives the same incident (everyone plays the same day)', a === b && a !== c); }
+  { let fair = 0, hard = 0, n = 40;
+    for (let i = 1; i <= n; i++) { const L = genIncident(i * 7919); if (runGen(L, expertPlan(L)).stars >= 2) fair++; if (runGen(genIncident(i * 7919), []).stars < 2) hard++; }
+    ok(`Daily balance: a sensible build clears ★★ on every generated day (${fair}/${n})`, fair === n);
+    ok(`Daily balance: doing nothing never reaches ★★ (${hard}/${n})`, hard === n); }
+  { const s1 = oncallShift(null, 1, 5); build(s1, 's2'); upgrade(s1, 's0'); buyPolicy(s1, 'breaker'); start(s1); while (!s1.over) step(s1);
+    const s2 = oncallShift(s1, 2, 6), keep = s2.comps.s2 && s2.comps.s0.lvl === 1 && s2.breaker && Math.abs(s2.money - (Math.max(0, s1.money) + ONCALL_PAY)) < 1e-6;
+    ok('On-call: the next shift keeps your machines, sizes, policies and money (+ shift pay)', keep);
+    const m0 = s2.money; applyPerk(s2, 'cash', 1); applyPerk(s2, 'thrift', 1);
+    ok('On-call perks: cash adds $700, thrift cuts upkeep by 20%', Math.abs(s2.money - m0 - 700) < 1e-9 && Math.abs(s2.perkUp - 0.8) < 1e-12);
+    const sc = n => Math.max(...genIncident(77, { mode:'oncall', n }).traffic.map(x => x[1]));
+    ok('On-call: later shifts bring more traffic', sc(12) > sc(6) * 1.3 && sc(6) > sc(1)); }
+  for (const id in CH_PLANS) for (const ch in CH_PLANS[id]) {
+    const L = challengeLevel(id, ch), base = (PLANS[id] || []).filter(p => !(ch === 'nocache' && p[2] === 'cache'));
+    const g = runGen(challengeLevel(id, ch), CH_PLANS[id][ch]), b = runGen(L, base);
+    ok(`Challenge ${id}/${ch}: the usual plan is not enough (${b.stars}★) but a known plan clears ★★ (${g.stars}★)`, b.stars < 2 && g.stars >= 2);
+  }
   return R;
 }
 
 return { slotAllowed, PENALTY, DT, TYPES, SLOTS, SLOT_TYPE, SERVERS, REPLICAS, LEVELS, LEVEL, BACKOFF_PRICE, POOL, POLICY, AUTO_RATE, kf, stageW, zoneOf, zoneC, freshOn, NEW8, FAILOVER, TTL_SHORT_HIT,
   newGame, start, step, build, canBuild, upgrade, upgradeCost, remove, canRemove, refund, buyBackoff, buyPolicy, canPolicy, rollback, canRollback, setSandbox, sbSpike, sbChaos, sbFlush,
-  grade, servedOf, diagnose, runPlan, PLANS, SHORTCUTS, runTests, inSystem };
+  grade, servedOf, diagnose, runPlan, PLANS, SHORTCUTS, runTests, inSystem, CONN, jobLate,
+  genIncident, expertPlan, runGen, oncallShift, perkChoices, applyPerk, PERKS, ONCALL_PAY, CHALLENGES, challengeLevel, CH_OK, CH_PLANS, act, mulberry };
 })();
 if (typeof module !== 'undefined') module.exports = BT;
 </script>
@@ -1449,6 +1761,45 @@ en: {
   zoneNoPower:"No power in zone A. Wait until it comes back.",
   co_shard:"Peak {p} req/s, mostly writes. One database cannot take them all.",
   co_zone:"Peak {p} req/s. Zone B servers alone can take {c}.",
+  L_chat_t:"Concert Live Chat", L_chat_tag:"26,000 fans keep a chat open during the stream.",
+  L_chat_story:"At 20:00 the band goes live and 26,000 fans open the chat. Every viewer keeps a WebSocket connection open on one of your web servers, and every message must reach every viewer. One server cannot hold that many connections, but servers that cannot talk to each other split the chat into separate rooms.",
+  L_chat_hint:"Count connections, not only requests: a Medium server holds 8,000 open chats. With more than one server you need a Pub/Sub broker, or each message only reaches viewers on its own server.",
+  cd_chat:"Stream starts in {t}", ev_n_live:"The stream is live! Fans pour into the chat",
+  L_batch_t:"3 AM Settlement", L_batch_tag:"A big nightly job meets daytime traffic from overseas.",
+  L_batch_story:"At 03:00 the daily settlement starts: 28,000 pieces of work that must reach the bank before its cut-off at 03:01:25. In Korea it is the middle of the night, but it is daytime in America and those users are still shopping. Right now the job is a cron script that runs on your web servers.",
+  L_batch_hint:"At normal priority the job takes CPU from users. Low priority keeps users safe but may finish late. Workers that take pieces from a message queue keep both on time; watch the database, which stores every piece.",
+  cd_batch:"Settlement starts in {t}", ev_jobStart:"The 03:00 settlement job started", ev_jobDone:"Settlement finished before the cut-off", ev_jobDoneLate:"Settlement finished, but after the cut-off", missJob:"★★ needed the settlement done by {c}. It was late, so the result stops at ★.", by_jobLate:"Users were fine, but the settlement missed the bank cut-off.", ev_jobLate:"The bank cut-off passed: the settlement is late",
+  ev_prioOn:"Settlement switched to low priority", ev_prioOff:"Settlement back to normal priority",
+  L_global_t:"Global Launch", L_global_tag:"Midnight in Korea is daytime in America.",
+  L_global_story:"Your app launches worldwide at midnight Korean time, which is daytime in America. From 00:00 about 70% of visitors are in the US. Every page needs several round trips, and each one crosses the ocean, so far users wait over a second and many give up. Your home servers have room: distance is the problem.",
+  L_global_hint:"More home servers do not make the ocean shorter. A CDN serves pictures and scripts from nearby edges. A US region answers overseas reads close by, but only if GeoDNS sends users there.",
+  cd_global:"Launch in {t}", ev_n_launch:"Launched! Overseas users arrive",
+  n_broker:"Pub/Sub broker", b_broker:"Pub/Sub", d_broker:"Copies every chat message to every web server, so viewers on different servers see the same chat. Load = messages × servers.",
+  n_worker:"Worker pool", b_worker:"Workers", d_worker:"Background machines that take job pieces from the message queue, so the web servers keep serving users. Needs the queue.",
+  n_region:"US region", b_region:"US region", d_region:"Web servers plus a read copy of your data near overseas users. GeoDNS must send users here. Writes still go to the main database at home.",
+  pol_jobprio:"Low-priority job", pold_jobprio:"The settlement only uses CPU that users leave free (like nice on Linux). Users are safe; the job may be late.",
+  pol_geodns:"GeoDNS", pold_geodns:"DNS answers each user with the address of the nearest region. Without it, the US region gets nobody.",
+  c_conn:"More viewers wanted to chat than your servers could hold open connections for.", t_conn:"Count connections: S 3,000, M 8,000, L 20,000 per server. Add or grow servers before the stream.",
+  c_noBroker:"Several servers but no broker: each message reached only the viewers on its own server. (The game counts a missed message as a failed request that is sent again; in a real chat the others would just never see it.)", t_noBroker:"Build the Pub/Sub broker so every server gets every message. (One big server works too, until it runs out of connections.)",
+  c_brokerDown:"The broker was down or still starting while the chat was busy, so messages stayed on their own server.", t_brokerDown:"Build the broker before the stream starts, and give it room so it does not crash.",
+  c_brokerCap:"The broker could not copy every message to every server.", t_brokerCap:"Grow the broker: its load is messages × servers.",
+  c_jobOnWeb:"The settlement ran on the web servers at normal priority and took CPU from users.", t_jobOnWeb:"Move it to workers fed by a message queue, or at least switch it to low priority.",
+  c_jobLate:"The settlement missed the bank cut-off.", t_jobLate:"Low priority alone leaves it too little CPU. Workers take pieces from the queue at a steady pace: a Medium worker finishes in time.",
+  c_jobDb:"The workers wrote faster than the database could store.", t_jobDb:"A Medium worker is enough. Faster workers need a bigger database or a cap on their speed.",
+  c_workerNoQueue:"The workers had no queue to take job pieces from, so they sat idle.", t_workerNoQueue:"Build the message queue: jobs wait there and workers pull them.",
+  c_far:"Overseas users gave up: every page made several trips across the ocean.", t_far:"A CDN serves static files nearby. A US region with GeoDNS answers their reads close by.",
+  c_noGeo:"The US region stood idle: without GeoDNS nobody was sent there.", t_noGeo:"Turn on GeoDNS in Policies.",
+  c_regionCap:"The US region was too small for everyone sent there.", t_regionCap:"Grow the region, or add a CDN so it only handles the dynamic part.",
+  mt_chat1:"Server boxes now also show their open connections. One Medium server holds 8,000, and 26,000 fans are coming.",
+  mt_chat2:"More servers alone split the chat. Build the Pub/Sub broker here so every server gets every message.",
+  mt_batch1:"At 03:00 a 28,000-piece job starts on your web servers. Its progress is in the Mission panel.",
+  mt_batch2:"Choose how it runs: low priority in Policies, or a worker pool that takes pieces from a message queue.",
+  mt_global1:"From 00:00 most visitors are overseas. Distance, not server power, is the problem: every round trip crosses the ocean.",
+  mt_global2:"Build the US region here, then turn on GeoDNS in Policies so overseas users are sent to it.",
+  co_chat:"Peak {u} viewers online. Your servers can hold {c} open connections.", co_batch:"From 03:00 the job needs ~{j} pieces/s on top of ~{p} req/s of users. Your servers take {c}.",
+  co_global:"Peak {p} req/s, about 70% from overseas. Far users wait on the ocean, not on your servers.",
+  k_online:"Online / max", k_job:"Settlement", k_far:"From overseas", k_conn:"Connections", k_pace:"Pace", w_conn:"conn", w_job:"JOB {p}", w_late:"LATE", w_geo:"GEODNS OFF",
+  ach_chatty:"Group Chat", achd_chatty:"★★★ on Concert Live Chat", ach_night:"Night Shift", achd_night:"★★★ on 3 AM Settlement", ach_global:"Worldwide", achd_global:"★★★ on Global Launch",
   cd_zone:"Zone A power cut in {t}",
   shardPre:"Shard 2 must be built before Start: a new shard needs its half of the data copied in first.",
   c_poolDb:"Web servers ran out of database connections while the database was slow or down.",
@@ -1471,6 +1822,29 @@ en: {
   ach_wall:'Iron Wall', achd_wall:'★★★ on Midnight DDoS',
   ach_perfect:'Perfectionist', achd_perfect:'★★★ on every incident',
   ach_scholar:'Term Master', achd_scholar:'Unlock every card in the term book',
+  L_daily_t:'Daily Incident', L_daily_tag:'Same surprise for everyone today. Share your result.',
+  L_daily_story:'A new mix of trouble every day, the same for every player. You know what is coming, but not exactly when. ★★★ also needs you to finish with at least the money you started with.',
+  L_daily_hint:'Read the trouble list. Build what each one needs a few seconds before it hits: every box costs upkeep each second.',
+  L_oncall_t:'On-call', L_oncall_tag:'Endless shifts that keep getting busier. How long can you last?',
+  L_oncall_story:'You are on call. Every shift brings more traffic and new trouble. Your machines, policies and money carry over, and after each shift you pick one perk. The run ends when a shift falls below ★.',
+  L_oncall_hint:'What you build stays for the next shift. Keep the first goal (★) every shift or the run ends.',
+  modes:'Modes', dailyN:'#{n}', dailyDone:'Today {s} · streak {k}', dailyNew:'New today: {a}', oncallBest:'Best: shift {n}', oncallNone:'Endless. No runs yet.', lockedUntil:'Clear incident 05 to unlock',
+  threatsTitle:'Expected trouble', shiftTitle:'Shift {n}', perksHave:'Your perks',
+  th_wave:'Traffic wave', thd_wave:'A sudden crowd of readers.', th_writes:'Write rush', thd_writes:'Everyone submits at once. Writes cannot be cached.',
+  th_bots:'Bot attack', thd_bots:'Thousands of fake requests per second.', th_static:'File rush', thd_static:'Most requests are the same big files.',
+  th_cold:'Cache restart', thd_cold:'The cache is wiped in the middle of a wave.', th_slow:'Slow query', thd_slow:'The database runs at a third of its speed for 30 s.',
+  th_deploy:'Buggy release', thd_deploy:'A new version with a bug goes out.', th_outage:'Zone outage', thd_outage:'Zone A loses power for 30 s.',
+  cd_gen:'First trouble in {t}', ev_n_rush:'Write rush: everyone is submitting at once',
+  share:'Copy result', copied:'Copied. Paste it anywhere.', shareLabel:'Result to share', dailyBest:'Your best today: {s} · streak {k} day(s)',
+  shiftOk:'Shift {n} survived', runOver:'The run ended at shift {n}', ocRecord:'Best ever: shift {n}', nextShift:'Next shift', newRun:'New run',
+  pickPerk:'Pick one perk for shift {n}', pickTitle:'Between shifts', perkGot:'Perk: {p}', freePolicy:'Free policy: {p}',
+  pk_cash:'Budget boost', pkd_cash:'+$700 right now.', pk_thrift:'Reserved pricing', pkd_thrift:'Upkeep −20% for the rest of the run. Clouds give a discount when you commit to machines in advance.',
+  pk_premium:'Paid plan', pkd_premium:'Every user served earns 15% more.', pk_server:'Spare server', pkd_server:'A free Medium web server (or a free upgrade if every slot is full).',
+  pk_policy:'Platform team', pkd_policy:'One policy you do not have yet, free.', pk_cache:'Bigger cache', pkd_cache:'Your cache grows one size (or you get a free Medium cache).',
+  challenges:'Challenges', chIntro:'Same incident, harder rule. Reach ★★ to clear it.', chLocked:'Clear this incident (★) to unlock its challenges.',
+  ch_budget:'Half budget', chd_budget:'You start with 50% of the money.', ch_crowd:'Big crowd', chd_crowd:'30% more traffic (and bots).', ch_nocache:'No cache', chd_nocache:'The cache cannot be built.',
+  chDone:'Cleared', chOn:'Challenge: {c} · clear it at ★★', chCleared:'Challenge cleared!', chMissed:'Challenge not cleared yet: it needs ★★.', chN:'{n}/{m} challenges',
+  ach_hardy:'Hard Mode', achd_hardy:'Clear 5 challenges', ach_streak:'Regular', achd_streak:'Play the Daily Incident 3 days in a row', ach_veteran:'Pager Proof', achd_veteran:'Survive 8 on-call shifts in one run',
           by_win:"The service held up.", by_partial:"Many users were lost. The causes below show what broke.", by_lose:"The service went down. Read the causes below to see what to change.",
   by_bankrupt:"Money ran out. Either it was spent before the rush, or lost users drained it. The causes below show which.", newWords:"New terms appeared. Tap one to read it (the game pauses while you read).",
   tu_hello:"Welcome to your first shift. You run the backend of the school app. This tutorial goes one step at a time.",
@@ -1504,7 +1878,7 @@ en: {
   boardLabel:'System diagram. Use the arrow keys to move between boxes and Enter to open one.',
   phaseBuild:'Build phase · time is frozen', phaseLive:'Live', phasePaused:'Paused', phaseOver:'Incident over',
   start:'Start', pause:'Pause', resume:'Resume', report:'Report',
-  mission:'Mission', goal1:'Serve {a} of users', goal2:'Serve {b} of users', goal3:'…and finish with at least {m}',
+  mission:'Mission', goal1:'Serve {a} of users', goal2:'Serve {b} of users', goal3:'…and finish with at least {m}', goalJob:'Settlement done by {c}, or the result is capped at ★',
   sbGoal:'No goals here. Unlimited money. Try to break it.',
   usersLost:'Users lost', perSecNet:'Net income', timeLeft:'Time left', hint:'Hint',
   inspector:'Inspector', inspEmpty:'Click a box to see how it is doing, or click an empty dashed slot to build there.',
@@ -1616,7 +1990,7 @@ en: {
   mt_dep2:"Without a canary, watch for BUG tags on the servers and press Roll back quickly. Every second of a bad deploy costs users.",
   mt_merch1:"Three surprise merch drops. Autoscaling adds servers when they get busy, but new servers take seconds to boot, so it is always a little late. New servers copy your biggest server: upgrade one first, or it only clones Small ones.",
   mt_merch2:"Orders are writes. A queue protects the database, and idempotency keys stop a retried order from being charged twice.",
-  ach_clean:"Clean Deploy", achd_clean:"★★★ on Friday 5 PM Deploy", ach_scaler:"Elastic", achd_scaler:"★★★ on Festival Merch Drop", ach_all:"On-Call Veteran", achd_all:"Clear all twelve incidents",
+  ach_clean:"Clean Deploy", achd_clean:"★★★ on Friday 5 PM Deploy", ach_scaler:"Elastic", achd_scaler:"★★★ on Festival Merch Drop", ach_all:"On-Call Veteran", achd_all:"Clear every incident",
 },
 ko: {
   L_shard_t:"수강 정정 마감",
@@ -1725,6 +2099,45 @@ ko: {
   zoneNoPower:"존 A에 전원이 없습니다. 복구될 때까지 기다리세요.",
   co_shard:"최고 {p}건/초, 대부분 쓰기입니다. DB 한 대로는 다 받을 수 없습니다.",
   co_zone:"최고 {p}건/초. 존 B 서버만으로 {c}건/초를 받을 수 있습니다.",
+  L_chat_t:"콘서트 실시간 채팅", L_chat_tag:"방송 동안 팬 26,000명이 채팅창을 열어 둡니다.",
+  L_chat_story:"20시에 밴드 방송이 시작되면 팬 26,000명이 채팅창을 엽니다. 시청자마다 웹 서버 한 대에 웹소켓 연결을 하나씩 열어 두고, 모든 메시지는 모든 시청자에게 가야 합니다. 서버 한 대로는 그 많은 연결을 들고 있을 수 없지만, 서로 이야기하지 못하는 서버 여러 대는 채팅방을 여러 개로 쪼개 버립니다.",
+  L_chat_hint:"요청 수만이 아니라 연결 수를 세세요. M 서버 한 대는 열린 채팅 8,000개를 들고 있습니다. 서버가 두 대 이상이면 Pub/Sub 브로커가 있어야 메시지가 다른 서버의 시청자에게도 갑니다.",
+  cd_chat:"방송 시작까지 {t}", ev_n_live:"방송 시작! 팬들이 채팅창으로 몰려옵니다",
+  L_batch_t:"새벽 3시 정산", L_batch_tag:"밤의 큰 작업이 해외의 낮 트래픽과 겹칩니다.",
+  L_batch_story:"03시에 하루치 정산이 시작됩니다. 28,000조각의 작업을 03:01:25 은행 마감 전에 끝내야 합니다. 한국은 한밤중이지만 미국은 낮이라 그쪽 사용자는 계속 쇼핑 중입니다. 지금 정산은 웹 서버에서 도는 크론 스크립트입니다.",
+  L_batch_hint:"보통 우선순위의 작업은 사용자의 CPU를 빼앗습니다. 낮은 우선순위로 바꾸면 사용자는 안전하지만 늦게 끝날 수 있습니다. 메시지 큐에서 조각을 꺼내 가는 워커를 두면 둘 다 제시간에 맞출 수 있습니다. 조각마다 결과를 저장하는 DB도 지켜보세요.",
+  cd_batch:"정산 시작까지 {t}", ev_jobStart:"03시 정산 작업이 시작됐습니다", ev_jobDone:"정산이 마감 전에 끝났습니다", ev_jobDoneLate:"정산이 끝났지만 마감을 넘겼습니다", missJob:"★★은 정산을 {c}까지 끝내야 했습니다. 늦었기 때문에 결과는 ★에서 멈춥니다.", by_jobLate:"사용자는 괜찮았지만 정산이 은행 마감을 넘겼습니다.", ev_jobLate:"은행 마감이 지났습니다. 정산이 늦었습니다",
+  ev_prioOn:"정산을 낮은 우선순위로 바꿨습니다", ev_prioOff:"정산을 보통 우선순위로 되돌렸습니다",
+  L_global_t:"글로벌 출시", L_global_tag:"한국의 자정은 미국의 낮입니다.",
+  L_global_story:"앱이 한국 시간 자정에 전 세계 동시 출시됩니다. 그 시각 미국은 낮입니다. 00시부터 방문자의 약 70%가 미국에서 옵니다. 페이지마다 왕복이 여러 번 필요하고 매번 바다를 건너야 해서, 먼 사용자는 1초 넘게 기다리다 많이 떠납니다. 본사 서버는 여유가 있습니다. 문제는 거리입니다.",
+  L_global_hint:"본사 서버를 늘려도 바다는 짧아지지 않습니다. CDN은 그림과 스크립트를 가까운 엣지에서 줍니다. 미국 리전은 해외 사용자의 읽기 요청에 가까이서 응답하지만, GeoDNS가 사용자를 그리로 보내야 합니다.",
+  cd_global:"출시까지 {t}", ev_n_launch:"출시! 해외 사용자가 몰려옵니다",
+  n_broker:"Pub/Sub 브로커", b_broker:"Pub/Sub", d_broker:"채팅 메시지를 모든 웹 서버에 복사해서, 서로 다른 서버에 붙은 시청자도 같은 채팅을 봅니다. 부하는 메시지 수 × 서버 수입니다.",
+  n_worker:"워커 풀", b_worker:"워커", d_worker:"메시지 큐에서 작업 조각을 꺼내 처리하는 백그라운드 장비입니다. 웹 서버는 사용자에게 집중할 수 있습니다. 큐가 있어야 합니다.",
+  n_region:"미국 리전", b_region:"미국 리전", d_region:"해외 사용자 가까이에 둔 웹 서버와 데이터 읽기 사본입니다. GeoDNS가 사용자를 이리로 보내야 합니다. 쓰기는 여전히 본사 메인 DB로 갑니다.",
+  pol_jobprio:"정산을 낮은 우선순위로", pold_jobprio:"정산은 사용자가 남긴 CPU만 씁니다. 리눅스의 nice와 같습니다. 사용자는 안전하지만 정산이 늦을 수 있습니다.",
+  pol_geodns:"GeoDNS", pold_geodns:"DNS가 사용자마다 가장 가까운 리전의 주소를 알려 줍니다. 없으면 미국 리전에는 아무도 오지 않습니다.",
+  c_conn:"채팅하려는 시청자가 서버들이 열어 둘 수 있는 연결 수보다 많았습니다.", t_conn:"연결 수를 세세요. 서버 한 대당 S 3,000, M 8,000, L 20,000개입니다. 방송 전에 서버를 늘리거나 키우세요.",
+  c_noBroker:"서버는 여러 대인데 브로커가 없었습니다. 메시지가 같은 서버의 시청자에게만 갔습니다. (게임은 못 간 메시지를 실패한 요청으로 보고 다시 보내게 합니다. 실제 채팅에서는 다른 시청자가 그냥 못 보게 됩니다.)", t_noBroker:"Pub/Sub 브로커를 지어 모든 서버가 모든 메시지를 받게 하세요. 큰 서버 한 대도 연결이 모자라기 전까지는 됩니다.",
+  c_brokerDown:"채팅이 바쁠 때 브로커가 꺼져 있거나 켜지는 중이어서, 메시지가 같은 서버에만 머물렀습니다.", t_brokerDown:"방송이 시작되기 전에 브로커를 짓고, 다운되지 않게 여유 있는 크기로 두세요.",
+  c_brokerCap:"브로커가 모든 메시지를 모든 서버에 복사하지 못했습니다.", t_brokerCap:"브로커를 키우세요. 부하는 메시지 수 × 서버 수입니다.",
+  c_jobOnWeb:"정산이 웹 서버에서 보통 우선순위로 돌며 사용자의 CPU를 빼앗았습니다.", t_jobOnWeb:"메시지 큐와 워커로 옮기거나, 적어도 낮은 우선순위로 바꾸세요.",
+  c_jobLate:"정산이 은행 마감을 넘겼습니다.", t_jobLate:"낮은 우선순위만으로는 CPU가 모자랍니다. 워커는 큐에서 일정한 속도로 조각을 꺼냅니다. M 워커면 제시간에 끝납니다.",
+  c_jobDb:"워커가 DB가 저장할 수 있는 것보다 빨리 썼습니다.", t_jobDb:"M 워커면 충분합니다. 더 빠른 워커에는 더 큰 DB나 속도 제한이 필요합니다.",
+  c_workerNoQueue:"워커가 작업 조각을 꺼낼 큐가 없어서 놀았습니다.", t_workerNoQueue:"메시지 큐를 지으세요. 작업은 큐에서 기다리고 워커가 꺼내 갑니다.",
+  c_far:"해외 사용자가 떠났습니다. 페이지마다 바다를 여러 번 건넜습니다.", t_far:"CDN은 정적 파일을 가까이서 줍니다. GeoDNS와 미국 리전은 읽기 요청에 가까이서 응답합니다.",
+  c_noGeo:"미국 리전이 놀았습니다. GeoDNS가 없어서 아무도 그리로 가지 않았습니다.", t_noGeo:"정책에서 GeoDNS를 켜세요.",
+  c_regionCap:"미국 리전이 보내진 사용자를 다 받기엔 작았습니다.", t_regionCap:"리전을 키우거나, CDN을 둬서 리전이 동적인 부분만 처리하게 하세요.",
+  mt_chat1:"이제 서버 상자에 열린 연결 수도 나옵니다. M 서버 한 대는 8,000개를 들고 있고, 팬은 26,000명이 옵니다.",
+  mt_chat2:"서버만 늘리면 채팅방이 쪼개집니다. 여기에 Pub/Sub 브로커를 지어 모든 서버가 모든 메시지를 받게 하세요.",
+  mt_batch1:"03시에 28,000조각짜리 작업이 웹 서버에서 시작됩니다. 진행률은 임무 패널에 나옵니다.",
+  mt_batch2:"어떻게 돌릴지 고르세요. 정책에서 낮은 우선순위로 바꾸거나, 메시지 큐에서 조각을 꺼내는 워커 풀을 두세요.",
+  mt_global1:"00시부터 방문자 대부분이 해외에서 옵니다. 문제는 서버 힘이 아니라 거리입니다. 왕복할 때마다 바다를 건넙니다.",
+  mt_global2:"여기에 미국 리전을 지은 뒤, 정책에서 GeoDNS를 켜서 해외 사용자를 그리로 보내세요.",
+  co_chat:"최대 {u}명이 접속합니다. 지금 서버들은 연결 {c}개를 들고 있을 수 있습니다.", co_batch:"03시부터 사용자 ~{p}건/초에 더해 작업이 초당 ~{j}조각 필요합니다. 서버는 {c}건/초를 받습니다.",
+  co_global:"최고 {p}건/초, 그중 약 70%가 해외입니다. 먼 사용자는 서버가 아니라 바다를 기다립니다.",
+  k_online:"접속 / 한도", k_job:"정산", k_far:"해외 비율", k_conn:"연결", k_pace:"속도", w_conn:"연결", w_job:"정산 {p}", w_late:"마감 지남", w_geo:"GEODNS 꺼짐",
+  ach_chatty:"단체 채팅", achd_chatty:"콘서트 실시간 채팅 ★★★", ach_night:"야간 근무", achd_night:"새벽 3시 정산 ★★★", ach_global:"세계 진출", achd_global:"글로벌 출시 ★★★",
   cd_zone:"존 A 정전까지 {t}",
   shardPre:"샤드 2는 시작 전에 지어야 합니다. 새 샤드에는 먼저 자기 몫의 데이터를 복사해 넣어야 합니다.",
   c_poolDb:"DB가 느리거나 멈춘 동안 웹 서버의 DB 연결이 바닥났습니다.",
@@ -1747,6 +2160,29 @@ ko: {
   ach_wall:'철벽 방어', achd_wall:'자정의 디도스 ★★★',
   ach_perfect:'완벽주의자', achd_perfect:'모든 사건 ★★★',
   ach_scholar:'용어 박사', achd_scholar:'용어 도감 전부 열기',
+  L_daily_t:'오늘의 사건', L_daily_tag:'오늘은 모두가 같은 사건을 받습니다. 결과를 공유해 보세요.',
+  L_daily_story:'매일 새로운 조합의 문제가 오고, 모든 플레이어가 같은 사건을 받습니다. 무엇이 올지는 알지만 정확히 언제 올지는 모릅니다. ★★★을 받으려면 시작할 때보다 돈이 줄지 않아야 합니다.',
+  L_daily_hint:'예상 문제 목록을 읽고, 각 문제에 맞는 장비를 닥치기 몇 초 전에 지으세요. 장비는 매초 유지비가 듭니다.',
+  L_oncall_t:'당직 근무', L_oncall_tag:'끝없이 이어지고 점점 바빠지는 근무. 얼마나 버틸 수 있을까요?',
+  L_oncall_story:'당신이 당직입니다. 근무마다 트래픽이 늘고 새로운 문제가 옵니다. 장비, 정책, 돈은 다음 근무로 이어지고, 근무가 끝날 때마다 혜택을 하나 고릅니다. 어느 근무든 ★ 아래로 떨어지면 끝납니다.',
+  L_oncall_hint:'지은 장비는 다음 근무에도 남습니다. 근무마다 첫 번째 목표(★)를 지켜야 계속할 수 있습니다.',
+  modes:'모드', dailyN:'#{n}', dailyDone:'오늘 {s} · 연속 {k}일', dailyNew:'오늘의 문제: {a}', oncallBest:'최고 기록: {n}번째 근무', oncallNone:'끝없는 모드. 아직 기록이 없습니다.', lockedUntil:'05번 사건을 깨면 열립니다',
+  threatsTitle:'예상되는 문제', shiftTitle:'{n}번째 근무', perksHave:'가진 혜택',
+  th_wave:'트래픽 파도', thd_wave:'갑자기 읽는 사람이 몰려옵니다.', th_writes:'쓰기 폭주', thd_writes:'모두가 한꺼번에 제출합니다. 쓰기는 캐시할 수 없습니다.',
+  th_bots:'봇 공격', thd_bots:'초당 수천 건의 가짜 요청이 옵니다.', th_static:'파일 다운로드 폭주', thd_static:'요청 대부분이 똑같은 큰 파일입니다.',
+  th_cold:'캐시 재시작', thd_cold:'파도 한가운데에서 캐시가 비워집니다.', th_slow:'느린 쿼리', thd_slow:'DB가 30초 동안 3분의 1 속도로 느려집니다.',
+  th_deploy:'버그 있는 배포', thd_deploy:'버그가 섞인 새 버전이 배포됩니다.', th_outage:'존 정전', thd_outage:'존 A의 전원이 30초 동안 꺼집니다.',
+  cd_gen:'첫 문제까지 {t}', ev_n_rush:'쓰기 폭주: 모두가 한꺼번에 제출합니다',
+  share:'결과 복사', copied:'복사했습니다. 어디든 붙여 넣으세요.', shareLabel:'공유할 결과', dailyBest:'오늘 최고 기록: {s} · 연속 {k}일',
+  shiftOk:'{n}번째 근무 통과', runOver:'{n}번째 근무에서 끝났습니다', ocRecord:'역대 최고: {n}번째 근무', nextShift:'다음 근무', newRun:'새로 시작',
+  pickPerk:'{n}번째 근무에 가져갈 혜택을 하나 고르세요', pickTitle:'근무 교대', perkGot:'혜택: {p}', freePolicy:'무료 정책: {p}',
+  pk_cash:'예산 추가', pkd_cash:'지금 바로 +$700.', pk_thrift:'예약 요금제', pkd_thrift:'남은 근무 동안 유지비가 20% 줄어듭니다. 클라우드는 장비를 미리 약정하면 할인해 줍니다.',
+  pk_premium:'유료 요금제', pkd_premium:'처리한 사용자 한 명당 수익이 15% 늘어납니다.', pk_server:'예비 서버', pkd_server:'M 크기 웹 서버 한 대를 무료로 받습니다. 자리가 다 찼으면 무료 업그레이드를 받습니다.',
+  pk_policy:'플랫폼 팀', pkd_policy:'아직 없는 정책 하나를 무료로 받습니다.', pk_cache:'더 큰 캐시', pkd_cache:'캐시가 한 단계 커집니다. 캐시가 없으면 M 캐시를 무료로 받습니다.',
+  challenges:'도전 과제', chIntro:'같은 사건, 더 어려운 규칙. ★★를 받으면 완료입니다.', chLocked:'이 사건을 ★ 이상으로 깨면 도전 과제가 열립니다.',
+  ch_budget:'예산 절반', chd_budget:'돈을 50%만 가지고 시작합니다.', ch_crowd:'인파 폭증', chd_crowd:'트래픽과 봇이 30% 더 옵니다.', ch_nocache:'캐시 없이', chd_nocache:'캐시를 지을 수 없습니다.',
+  chDone:'완료', chOn:'도전: {c} · ★★면 완료', chCleared:'도전 과제 완료!', chMissed:'아직 완료하지 못했습니다. ★★가 필요합니다.', chN:'도전 {n}/{m}',
+  ach_hardy:'하드 모드', achd_hardy:'도전 과제 5개 완료', ach_streak:'단골', achd_streak:'오늘의 사건을 3일 연속 플레이', ach_veteran:'호출기 내성', achd_veteran:'당직 근무 한 번에 8번째 근무까지 버티기',
           by_win:"서비스가 버텼습니다.", by_partial:"사용자를 많이 놓쳤습니다. 아래 원인에서 무엇이 무너졌는지 확인하세요.", by_lose:"서비스가 멈췄습니다. 아래 원인을 보고 무엇을 바꿀지 정하세요.",
   by_bankrupt:"돈이 바닥났습니다. 러시 전에 다 썼거나, 떠난 사용자 때문에 손실이 쌓였습니다. 어느 쪽인지 아래 원인에 나옵니다.", newWords:"새 용어가 나왔습니다. 누르면 설명이 열리고, 읽는 동안 게임이 멈춥니다.",
   tu_hello:"첫 출근입니다. 학교 앱의 백엔드를 맡게 됩니다. 이 튜토리얼은 한 단계씩 진행됩니다.",
@@ -1780,7 +2216,7 @@ ko: {
   boardLabel:'시스템 도면. 방향키로 상자를 옮겨 다니고 Enter로 엽니다.',
   phaseBuild:'준비 단계 · 시간 정지', phaseLive:'진행 중', phasePaused:'일시정지', phaseOver:'사건 종료',
   start:'시작', pause:'일시정지', resume:'계속', report:'보고서',
-  mission:'목표', goal1:'사용자 {a} 처리', goal2:'사용자 {b} 처리', goal3:'…그리고 자금 {m} 이상 남기기',
+  mission:'목표', goal1:'사용자 {a} 처리', goal2:'사용자 {b} 처리', goal3:'…그리고 자금 {m} 이상 남기기', goalJob:'정산을 {c}까지 끝내야 합니다. 못 끝내면 최대 ★',
   sbGoal:'목표는 없습니다. 돈도 무제한. 마음껏 부숴 보세요.',
   usersLost:'떠난 사용자', perSecNet:'순수익', timeLeft:'남은 시간', hint:'힌트',
   inspector:'상세 정보', inspEmpty:'상자를 누르면 상태를 보고, 점선 빈칸을 누르면 거기에 지을 수 있습니다.',
@@ -1892,7 +2328,7 @@ ko: {
   mt_dep2:"카나리가 없다면 서버에 버그 표시가 뜨는지 보다가 바로 롤백을 누르세요. 잘못된 배포가 1초 이어질 때마다 사용자를 잃습니다.",
   mt_merch1:"깜짝 굿즈 판매가 세 번 있습니다. 오토스케일링은 서버가 바빠지면 서버를 늘리지만, 새 서버가 켜지는 데 몇 초가 걸려 늘 조금 늦습니다. 새 서버는 가장 큰 서버를 복제하므로, 먼저 한 대를 업그레이드하세요. 아니면 소형만 늘어납니다.",
   mt_merch2:"주문은 쓰기입니다. 큐가 DB를 보호하고, 멱등성 키는 다시 보낸 주문이 두 번 결제되지 않게 막습니다.",
-  ach_clean:"무사고 배포", achd_clean:"금요일 오후 5시 배포 ★★★", ach_scaler:"고무줄 서버", achd_scaler:"축제 굿즈 판매 ★★★", ach_all:"베테랑 당직자", achd_all:"사건 열두 개 모두 클리어",
+  ach_clean:"무사고 배포", achd_clean:"금요일 오후 5시 배포 ★★★", ach_scaler:"고무줄 서버", achd_scaler:"축제 굿즈 판매 ★★★", ach_all:"베테랑 당직자", achd_all:"모든 사건 클리어",
 }};
 let lang = Q.get('lang') || 'en'; if (!STR[lang]) lang = 'en'; // always opens in English
 const t = (k, p) => { let s = STR[lang][k] ?? STR.en[k] ?? k; if (p) for (const x in p) s = s.split('{' + x + '}').join(p[x]); return s; };
@@ -1939,6 +2375,12 @@ en: {
   spof:["Single point of failure", "One part whose failure takes the whole system down.", "A bridge that is the only road into a village.", "A main database in one zone with no copy is a single point of failure: when zone A goes dark, nothing can take its place.", "Found by asking 'what if this died?' for every box. A single load balancer, a single database or a single DNS provider are classic examples."],
   failover:["Failover and standby", "A standby is a copy kept ready. Failover is switching to it when the primary dies: health checks notice, and the standby is promoted to primary.", "A spare goalkeeper on the bench who comes on when the first one is hurt.", "The standby DB copies the main DB and takes no traffic. Once the main DB has been down for 4 s, the standby is promoted. The old one comes back as the new standby.", "Managed databases (Amazon RDS Multi-AZ, Cloud SQL HA) do this automatically, typically in tens of seconds to a couple of minutes. With asynchronous copying, the last few changes can be lost; how much loss you accept is the recovery point objective (RPO)."],
   slo:["SLO and error budget", "An SLO (service level objective) is a goal for how reliable a service must be, such as serving 95% of users. The error budget is the failure that goal still allows.", "A bus company promising 95% of buses on time: it may be late once in 20 trips, and no more.", "The ★★ goal is your SLO. The postmortem shows how much of the error budget you used; over 100% means it was blown.", "From Google's SRE practice: while budget remains, teams ship features; once it is spent, they work on reliability first."],
+  websocket:["WebSocket", "A connection that stays open after the page loads, so the server can push new messages at once instead of the browser asking again and again.", "A phone call that stays connected, instead of sending a new letter for every sentence.", "Every viewer keeps one open on a web server. A server holds 3,000 / 8,000 / 20,000 open connections (S / M / L). Viewers past the limit cannot chat. These are game numbers: a tuned real server can hold tens or hundreds of thousands.", "Each open connection costs memory and a socket even when nobody talks. Chat, live scores, multiplayer games and stock tickers use WebSockets (or server-sent events). Big services run the connection layer on separate gateway servers."],
+  pubsub:["Pub/Sub broker", "Publish/subscribe: a sender publishes a message to a topic once, and the broker delivers a copy to everyone subscribed to that topic.", "A group chat: you post once and everyone in the group gets it, instead of texting each friend.", "Without it, a message only reaches viewers on the same web server, so adding servers makes the chat worse. With it, every server gets every message. Its load is messages × servers.", "Redis Pub/Sub, NATS, Kafka and Google Pub/Sub are common choices. Chat apps route messages through a layer like this so people connected to different servers can talk. Left out of this game: after the broker, each server still sends the message to every one of its viewers (messages × viewers), which is the biggest real cost."],
+  bgjob:["Background jobs & workers", "Work that does not have to answer a user right now (reports, emails, settlements) runs later on separate worker machines that take tasks from a queue.", "A restaurant where kitchen staff wash the dishes, instead of the waiters washing plates between orders.", "The 03:00 settlement has 28,000 pieces. On the web servers it takes their CPU; workers pull the pieces from the message queue instead (S / M / L: 150 / 350 / 800 pieces/s). On a web server one piece costs 3 units of CPU, because web servers are not set up for heavy batch work. Every piece also writes to the database.", "Celery, Sidekiq, BullMQ and AWS SQS + Lambda are common. Make jobs idempotent so a piece that runs twice after a crash does no harm, and cap worker speed so the database is not swamped."],
+  priority:["Priority & throttling", "Urgent work gets first claim on a machine; less urgent work only uses what is left over.", "An ambulance gets the road first; delivery trucks drive in the gaps.", "'Low-priority job' makes the settlement use only the CPU that users leave free. Users are safe, but the job may miss its deadline.", "Linux nice levels, Kubernetes priority classes and per-queue concurrency limits do this. Separate machines (workers) are the stronger guarantee: on shared machines a busy job still slows its neighbours a little (memory, cache, disk)."],
+  region:["Region", "A separate group of data centers far away (for example US-East or EU-West). Putting servers and a read copy of the data there puts them close to those users.", "Opening a second store across the ocean instead of shipping every order from home.", "The US region box is web servers plus a read copy of your data. It answers overseas reads nearby; their writes still travel to the main database at home. Capacity 300 / 700 / 1,600 req/s. The game counts far users who give up, but does not add the ocean to the latency chart.", "A round trip between Seoul and the US west coast takes about 120–150 ms in practice (light in fiber alone needs about 90 ms), and a page that needs 4–6 round trips feels slow. Multi-region setups usually keep one primary for writes, or use a database built for many writers (Spanner, DynamoDB global tables)."],
+  geodns:["GeoDNS", "DNS that answers with a different server address depending on where the user is, so each user is sent to the nearest region.", "One phone number for a help line that rings the office in your own country.", "Turn it on in Policies. Without it nobody learns the US region's address, so the region sits idle.", "Route 53 latency-based routing and Cloudflare load balancing do this; anycast reaches a similar result without DNS, by routing one IP address to the nearest site. DNS answers are cached for the record's TTL, so moving users to another region is not instant."],
 },
 ko: {
   request:['요청', '사용자의 앱이 서버에 보내는 메시지예요. 뭔가를 보여 달라고(메뉴 보기) 하거나, 바꿔 달라고(수강 신청) 합니다.', '식당 주방에 들어가는 주문서.', '보드 위를 움직이는 점 하나하나가 요청 묶음이에요.', '웹에서는 보통 HTTP 요청이에요. 읽을 때는 GET /menu, 쓸 때는 POST /enroll 같은 식이죠.'],
@@ -1980,6 +2422,12 @@ ko: {
   spof:["단일 장애점", "그 하나가 고장 나면 시스템 전체가 멈추는 부분이에요.", "마을로 들어가는 유일한 다리.", "사본 없이 존 A에만 있는 메인 DB가 단일 장애점이에요. 존 A가 꺼지면 대신할 것이 없어요.", "상자마다 '이게 죽으면?'을 물어서 찾아요. 로드 밸런서 한 대, DB 한 대, DNS 업체 하나가 대표적인 예예요."],
   failover:["페일오버와 대기 DB", "대기 DB는 언제든 쓸 수 있게 준비해 둔 사본이에요. 페일오버는 원본이 죽었을 때 헬스 체크가 알아채고 대기 DB를 원본으로 올리는(승격) 거예요.", "주전 골키퍼가 다치면 벤치의 후보 골키퍼가 들어가는 것.", "대기 DB는 메인 DB를 복사만 하고 트래픽은 받지 않아요. 메인 DB가 4초 동안 꺼져 있으면 승격돼요. 옛 메인 DB는 살아나면 새 대기 DB가 돼요.", "관리형 DB(Amazon RDS Multi-AZ, Cloud SQL HA)는 보통 수십 초에서 2분 정도에 자동으로 해 줘요. 비동기 복제라면 마지막 몇 건이 사라질 수 있어요. 얼마나 잃어도 되는지 정한 것이 복구 시점 목표(RPO)예요."],
   slo:["SLO와 오류 예산", "SLO(서비스 수준 목표)는 서비스가 얼마나 믿을 만해야 하는지 정한 목표예요(예: 사용자 95% 처리). 오류 예산은 그 목표가 아직 허용하는 실패의 양이에요.", "버스 회사가 95% 정시 운행을 약속하면, 20번 중 1번까지는 늦어도 되고 그 이상은 안 돼요.", "★★ 목표가 이 게임의 SLO예요. 사후 분석에 오류 예산을 얼마나 썼는지 나오고, 100%를 넘으면 예산을 다 쓴 거예요.", "구글 SRE 방식이에요. 예산이 남아 있으면 기능을 내보내고, 다 쓰면 안정성 작업을 먼저 해요."],
+  websocket:["웹소켓", "페이지가 열린 뒤에도 끊지 않고 유지하는 연결이에요. 브라우저가 계속 다시 묻지 않아도 서버가 새 메시지를 바로 보낼 수 있어요.", "문장마다 편지를 새로 보내는 대신, 전화를 끊지 않고 계속 이야기하는 것과 같아요.", "시청자마다 웹 서버 한 대에 연결을 하나씩 열어 둬요. 서버 한 대는 열린 연결을 3,000 / 8,000 / 20,000개(S / M / L)까지 들고 있을 수 있고, 그보다 많이 온 시청자는 채팅을 못 해요. 게임용 숫자예요. 잘 조정한 실제 서버는 수만~수십만 개도 들고 있어요.", "열린 연결은 아무도 말하지 않아도 메모리와 소켓을 차지해요. 채팅, 실시간 점수, 멀티플레이 게임, 주식 시세가 웹소켓(또는 SSE)을 써요. 큰 서비스는 연결만 맡는 게이트웨이 서버를 따로 둬요."],
+  pubsub:["Pub/Sub 브로커", "발행/구독이에요. 보내는 쪽은 주제(토픽)에 메시지를 한 번만 올리고, 브로커가 그 주제를 구독한 모두에게 사본을 전해 줘요.", "친구마다 문자를 보내는 대신 단체 채팅방에 한 번 올리면 모두가 받는 것과 같아요.", "브로커가 없으면 메시지는 같은 웹 서버에 붙은 시청자에게만 가요. 그래서 서버를 늘릴수록 채팅이 더 망가져요. 브로커가 있으면 모든 서버가 모든 메시지를 받아요. 브로커의 부하는 메시지 수 × 서버 수예요.", "Redis Pub/Sub, NATS, Kafka, Google Pub/Sub를 많이 써요. 채팅 앱은 이런 층을 거쳐서, 서로 다른 서버에 붙은 사람끼리 대화할 수 있게 해요. 이 게임에서 뺀 것: 브로커 다음에도 서버마다 자기 시청자 모두에게 메시지를 보내야 해요(메시지 수 × 시청자 수). 실제로는 이게 가장 큰 비용이에요."],
+  bgjob:["백그라운드 작업과 워커", "사용자에게 지금 바로 답할 필요가 없는 일(보고서, 메일, 정산)은 나중에, 큐에서 일을 꺼내 가는 별도의 워커 장비에서 처리해요.", "웨이터가 주문 사이사이 설거지를 하는 대신, 주방 직원이 따로 설거지를 맡는 식당과 같아요.", "새벽 3시 정산은 28,000조각이에요. 웹 서버에서 돌리면 서버의 CPU를 빼앗고, 워커를 두면 메시지 큐에서 조각을 꺼내 처리해요(S / M / L: 초당 150 / 350 / 800조각). 웹 서버에서는 조각 하나가 CPU 3단위를 먹어요. 웹 서버는 무거운 일괄 작업에 맞춰져 있지 않기 때문이에요. 조각마다 DB에 결과를 써요.", "Celery, Sidekiq, BullMQ, AWS SQS + Lambda를 많이 써요. 장애 뒤 같은 조각이 두 번 돌아도 문제없게 멱등하게 만들고, DB가 버티도록 워커 속도를 제한해요."],
+  priority:["우선순위와 조절", "급한 일이 먼저 장비를 쓰고, 덜 급한 일은 남는 만큼만 쓰게 하는 거예요.", "구급차가 먼저 지나가고, 택배 트럭은 그 사이 빈틈으로 다니는 것과 같아요.", "'정산을 낮은 우선순위로'를 켜면 정산은 사용자가 남긴 CPU만 써요. 사용자는 안전하지만 정산이 마감을 넘길 수 있어요.", "리눅스 nice, 쿠버네티스 PriorityClass, 큐별 동시 실행 제한이 이런 일을 해요. 장비를 아예 나누는 워커가 더 확실해요. 같은 장비를 나눠 쓰면 바쁜 작업이 메모리, 캐시, 디스크를 통해 옆 작업을 조금은 느리게 만들어요."],
+  region:["리전", "멀리 떨어진 별도의 데이터센터 묶음이에요(예: 미국 동부, 유럽 서부). 그곳에 서버와 데이터 읽기 사본을 두면 그 지역 사용자와 가까워져요.", "모든 주문을 본점에서 배송하는 대신, 바다 건너에 지점을 하나 더 내는 것과 같아요.", "미국 리전 상자는 웹 서버와 데이터 읽기 사본을 묶은 거예요. 해외 사용자의 읽기 요청에는 가까이서 응답하고, 쓰기는 여전히 바다 건너 본사의 메인 DB로 가요. 용량은 초당 300 / 700 / 1,600건이에요. 게임은 기다리다 떠난 먼 사용자는 세지만, 바다를 건너는 시간을 지연 시간 그래프에 더하지는 않아요.", "서울과 미국 서부를 한 번 왕복하는 데 실제로 120~150ms쯤 걸려요(광섬유 속 빛만으로도 약 90ms예요). 페이지 하나에 왕복이 4~6번 필요하면 느리게 느껴져요. 멀티 리전은 보통 쓰기용 메인 DB를 하나만 두거나, Spanner나 DynamoDB 글로벌 테이블처럼 여러 곳에서 쓸 수 있게 만든 DB를 써요."],
+  geodns:["GeoDNS", "사용자가 어디 있는지에 따라 다른 서버 주소를 알려 주는 DNS예요. 사용자를 가장 가까운 리전으로 보내요.", "같은 대표 번호로 전화해도 우리나라 지점으로 연결되는 고객센터와 같아요.", "정책에서 켜요. 끄면 아무도 미국 리전의 주소를 모르니, 지어 놓아도 놀아요.", "Route 53 지연 시간 기반 라우팅과 Cloudflare 로드 밸런싱이 이런 일을 해요. 애니캐스트는 DNS 없이, 같은 IP 주소를 가장 가까운 곳으로 보내 비슷한 효과를 내요. DNS 응답은 레코드의 TTL 동안 캐시되므로 사용자를 다른 리전으로 옮기는 데 시간이 걸려요."],
 },
 };
 
@@ -2007,6 +2455,24 @@ const saveProg = () => store.set('bt.v1', JSON.stringify(prog));
 // ---------------- state ----------------
 let S = null, running = false, speed = 1, sel = null, hover = null, shownPM = false, modalKind = null, pmAt = 0, menuResume = false, termBack = false, lastBuy = -1e9, lastBuySel = null;
 const isSb = () => S && S.level.id === 'sandbox';
+// v9 modes. make() rebuilds the current game from scratch (Try again / Start fresh)
+let make = null;
+const oc = { seed:0, n:0, prev:null, perk:null };
+const DAY0 = Date.UTC(2026, 11, 30);
+const dayNum = () => { if (Q.has('day')) return Math.max(1, +Q.get('day') | 0); const d = new Date(); return Math.floor((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - DAY0) / 864e5) + 1; };
+const dayDate = n => new Date(DAY0 + (n - 1) * 864e5).toISOString().slice(0, 10);
+const dailySeed = n => (Math.imul(n, 2654435761) ^ 0x2545f491) >>> 0;
+const isGen = () => !!(S && S.level.gen);
+prog.daily = prog.daily && typeof prog.daily === 'object' ? prog.daily : {};
+prog.ch = prog.ch && typeof prog.ch === 'object' ? prog.ch : {};
+prog.oc = prog.oc && typeof prog.oc === 'object' ? prog.oc : {};
+const modesOpen = () => (prog.stars.ddos || 0) >= 1 || Q.has('all');
+const chCount = () => Object.values(prog.ch).reduce((a, o) => a + Object.keys(o || {}).length, 0);
+const TH_TERM = { wave:'rps', writes:'mq', bots:'limiter', static:'cdn', cold:'coldcache', slow:'breaker', deploy:'canary', outage:'failover' };
+function startDaily(){ const n = dayNum(); make = () => BT.newGame(BT.genIncident(dailySeed(n), { mode:'daily' })); startLevel('daily', true, make()); S.day = n; }
+function shiftMaker(){ const prev = oc.prev, n = oc.n, perk = oc.perk; return () => { const s2 = BT.oncallShift(prev, n, (oc.seed + n * 7919) >>> 0); if (perk) { s2.freePol = BT.applyPerk(s2, perk, (oc.seed ^ n) >>> 0); } return s2; }; }
+function startOncall(){ oc.seed = (Math.random() * 4294967296) >>> 0; if (Q.has('seed')) oc.seed = +Q.get('seed') >>> 0; oc.n = 1; oc.prev = null; oc.perk = null; make = shiftMaker(); startLevel('oncall', true, make()); }
+function startChallenge(id, ch){ make = () => BT.newGame(BT.challengeLevel(id, ch)); startLevel(id, true, make()); }
 
 // ---------------- title ----------------
 function renderTitle(){
@@ -2021,10 +2487,17 @@ function renderTitle(){
       <span class="lvl-n">${lvlNum(L.id)}</span>
       <span class="lvl-t">${esc(t('L_' + L.id + '_t'))}</span>
       <span class="lvl-time">${sb ? '' : clockStr(L.clock, 30)}</span>
-      <span class="lvl-tag">${esc(open ? t('L_' + L.id + '_tag') : t('locked'))}</span>
+      <span class="lvl-tag">${esc(open ? t('L_' + L.id + '_tag') : t('locked'))}${BT.CH_OK[L.id] && open && (prog.stars[L.id] || 0) >= 1 ? `<span class="lvl-ch">◆ ${esc(t('chN', { n: Object.keys(prog.ch[L.id] || {}).length, m: BT.CH_OK[L.id].length }))}</span>` : ''}</span>
       <span class="lvl-stars"${sb ? '' : ` role="img" aria-label="${st} / 3"`}>${sb ? '' : starsHTML(st)}</span></button>`;
     list.appendChild(li);
   });
+  const ml = $('#modeList'), open = modesOpen(), dn = dayNum(), dd = prog.daily[dn], ob = prog.oc.best || 0;
+  const today = BT.genIncident(dailySeed(dn), { mode:'daily' });
+  ml.innerHTML = `<li><button class="lvl-row" type="button" data-mode="daily" ${open ? '' : 'disabled'}><span class="lvl-n">D</span><span class="lvl-t">${esc(t('L_daily_t'))}</span><span class="lvl-time">${esc(t('dailyN', { n: dn }))}</span>
+      <span class="lvl-tag">${esc(!open ? t('lockedUntil') : dd ? t('dailyDone', { s: '★'.repeat(dd.stars) + '☆'.repeat(3 - dd.stars), k: prog.daily.streak || 1 }) : t('dailyNew', { a: today.threats.map(k => t('th_' + k)).join(' · ') }))}</span>
+      <span class="lvl-stars"${dd ? ` role="img" aria-label="${dd.stars} / 3"` : ''}>${dd ? starsHTML(dd.stars) : ''}</span></button></li>
+    <li><button class="lvl-row" type="button" data-mode="oncall" ${open ? '' : 'disabled'}><span class="lvl-n">OC</span><span class="lvl-t">${esc(t('L_oncall_t'))}</span><span class="lvl-time">${ob ? esc(t('oncallBest', { n: ob })) : ''}</span>
+      <span class="lvl-tag">${esc(!open ? t('lockedUntil') : t('L_oncall_tag'))}</span><span class="lvl-stars"></span></button></li>`;
   $('#tByte').textContent = t(prog.stars.intro ? 'titleHi2' : 'titleHi');
   $('#tBook').textContent = t('glossaryN', { n: seenTerms.size, m: TERM_IDS.length });
   $('#badgeList').innerHTML = ACH.map(id => badgeHTML(id, !!prog.ach[id])).join('');
@@ -2050,15 +2523,16 @@ function setLang(l){
 }
 
 // ---------------- level lifecycle ----------------
-function startLevel(id, brief = true){
-  S = BT.newGame(id); running = false; sel = null; hover = null; shownPM = false; pmAt = 0; termBack = false; chartLen = -1;
+function startLevel(id, brief = true, S0){
+  if (!S0) make = () => BT.newGame(id);
+  S = S0 || BT.newGame(id); running = false; sel = null; hover = null; shownPM = false; pmAt = 0; termBack = false; chartLen = -1;
   dots.length = 0; marks.length = 0; for (const k in spawnAcc) delete spawnAcc[k]; for (const k in fx) delete fx[k]; edgeSig = ''; S.prep = [];
   $('#pager').innerHTML = ''; hideSheet();
   $('#title').hidden = true; $('#game').hidden = false;
   const i = levelIdx(id);
   $('#hudNum').textContent = lvlNum(id);
   hideByte(); termQ.length = 0; termPaused = false; spot(null); newAch = [];
-  tut.on = false; if (S.level.tutorial) tutStart(TUT, 'intro'); else if (LEVEL_TUT[id] && !prog.tut[id] && !Q.has('notut')) tutStart(LEVEL_TUT[id], id); else tutEnd();
+  tut.on = false; if (S.level.tutorial && !S.level.ch) tutStart(TUT, 'intro'); else if (LEVEL_TUT[id] && !prog.tut[id] && !Q.has('notut') && !S.level.ch) tutStart(LEVEL_TUT[id], id); else tutEnd();
   applyStatic(); renderMission(); renderInsp(true); renderClient(true); renderSb(); syncToolbar(); setSpeed(speed);
   resizeBoard(); drawCharts(true); updateHud();
   if (brief && id !== 'sandbox') showBriefing(); else closeModal();
@@ -2089,7 +2563,7 @@ function servedClass(x){ const g = S.level.goal; return x >= g[1] ? 'good' : x >
 function updateHud(){
   if (!S) return;
   const L = S.level, h = S.hist[S.hist.length - 1];
-  $('#hudTitle').textContent = t('L_' + L.id + '_t');
+  $('#hudTitle').textContent = L.gen ? modeTitle() : L.ch ? t('L_' + L.id + '_t') + ' · ' + t('ch_' + L.ch) : t('L_' + L.id + '_t');
   $('#hudClock').textContent = clockStr(L.clock, S.t);
   const m = $('#hudMoney'); m.textContent = fmt$(S.money); m.className = 'v' + (isFinite(S.money) && S.money < S.upkeepNow * 15 && S.started ? ' bad' : '');
   const sv = servedFrac(), se = $('#hudServed'); se.textContent = fmtPct(sv); se.className = 'v ' + (S.tot.success + S.tot.lost > 0 ? servedClass(sv) : '');
@@ -2105,7 +2579,7 @@ function updateHud(){
   const side = $('.side'); side.classList.toggle('more', side.scrollHeight > side.clientHeight + side.scrollTop + 4);
   updateCoach();
 }
-function levelPeak(L){ let p = 0, b = 0; for (const [, v] of L.traffic || []) p = Math.max(p, v); for (const [, v] of L.bots || []) b = Math.max(b, v); return [p, b]; }
+function levelPeak(L){ let p = 0, b = 0; for (const [, v] of L.traffic || []) p = Math.max(p, v); for (const [, v] of L.bots || []) b = Math.max(b, v); const cr = L.crowd || 1; return [p * cr, b * cr]; }
 function updateCoach(){
   const L = S.level, el = $('#coach'); let msg;
   if (isSb() || S.over) { el.hidden = true; return; }
@@ -2113,11 +2587,11 @@ function updateCoach(){
     const [p, b] = levelPeak(L), up = BT.SERVERS.filter(k => S.comps[k]), fed = S.comps.lb ? up : up.slice(0, 1);
     const cap = fed.reduce((a, k) => a + BT.TYPES.server.cap[S.comps[k].lvl], 0);
     const zb = fed.filter(k => BT.zoneOf(k) === 'B').reduce((a, k) => a + BT.TYPES.server.cap[S.comps[k].lvl], 0);
-    msg = L.viral ? t('co_unknown') : L.hot ? t('co_shard', { p: fmtN(Math.round(p / 10) * 10) }) : L.zones ? t('co_zone', { p: fmtN(Math.round(p / 10) * 10), c: fmtN(zb) })
+    msg = L.ws ? t('co_chat', { u: fmtN(Math.max(...L.ws.users.map(x => x[1]))), c: fmtN(fed.reduce((a, k) => a + BT.CONN[S.comps[k].lvl], 0)) }) : L.job ? t('co_batch', { j: fmtN(Math.round(L.job.units / (L.job.due - L.job.t0))), p: fmtN(Math.round(p / 10) * 10), c: fmtN(cap) }) : L.geo ? t('co_global', { p: fmtN(Math.round(p / 10) * 10) }) : L.viral ? t('co_unknown') : L.hot ? t('co_shard', { p: fmtN(Math.round(p / 10) * 10) }) : L.zones ? t('co_zone', { p: fmtN(Math.round(p / 10) * 10), c: fmtN(zb) })
       : t('co_peak', { p: fmtN(Math.round(p / 10) * 10), c: fmtN(cap) }) + (b > 0 ? t('co_bots', { b: fmtN(b) }) : '');
   } else {
     let worst = null, wu = 0, down = null;
-    for (const k of BT.SLOTS) { const c = S.comps[k]; if (!c) continue; if (c.state === 'down' && !down) down = k; if ((c.util || 0) > wu) { wu = c.util; worst = k; } }
+    for (const k of BT.SLOTS) { const c = S.comps[k]; if (!c) continue; if (c.state === 'down' && !down) down = k; if (k !== 'wk' && (c.util || 0) > wu) { wu = c.util; worst = k; } }
     // servers that only wait on a busy database are not the problem: point at the database
     if (worst && BT.SLOT_TYPE[worst] === 'server') for (const k of ['db', 'db2']) { const c = S.comps[k]; if (c && c.state === 'up' && (c.util || 0) > 0.9) { worst = k; wu = c.util; break; } }
     msg = down ? t('co_down', { c: compName(down) }) : wu > 0.9 ? t('co_hot', { c: compName(worst), u: Math.round(wu * 100) }) : t('co_ok');
@@ -2133,6 +2607,7 @@ function renderMission(){
     ['★', t(gk(L, 'goal1'), { a: (L.goal[0] * 100) + '%' })],
     ['★★', t(gk(L, 'goal2'), { b: (L.goal[1] * 100) + '%' })],
     ['★★★', t('goal3', { m: fmt$(L.moneyGoal) })],
+    ...(L.job ? [['!', t('goalJob', { c: clockStr(L.clock, L.job.due) })]] : []),
   ].map(([s, x], i) => `<li data-g="${i}"><span class="s" aria-hidden="true">${s}</span><span>${esc(x)}<span class="gok"> ✓ <span class="sr-only">${esc(t('goalMet'))}</span></span></span></li>`).join('');
   const meter = $('#servedMeter');
   meter.querySelectorAll('.mark').forEach(e => e.remove());
@@ -2151,9 +2626,15 @@ function updateMission(){
   const ne = $('#kvNet'); ne.textContent = isSb() ? '∞' : (net >= 0 ? '+' : '−') + '$' + Math.abs(net).toFixed(1) + '/s';
   ne.style.color = !isSb() && net < 0 && S.started ? 'var(--bad-ink)' : '';
   $('#kvLeft').textContent = isSb() ? '∞' : mmss(Math.max(0, L.dur - S.t));
+  { const xk = $('#kvXk'), xv = $('#kvX'), on = !!(L.ws || L.job || L.geo); xk.hidden = xv.hidden = !on;
+    if (on) { xk.textContent = t(L.ws ? 'k_online' : L.job ? 'k_job' : 'k_far');
+      const wsMax = S.started ? S.wsCap : BT.SERVERS.filter(k => S.comps[k]).reduce((a, k) => a + BT.CONN[S.comps[k].lvl], 0);
+      xv.textContent = L.ws ? fmtK(S.wsU || BT.kf(L.ws.users, 0)) + ' / ' + fmtK(wsMax || 0) : L.job ? (BT.jobLate(S) && (S.jobDoneT != null || S.t >= L.job.due) ? t('w_late') : Math.floor(Math.min(1, S.jobDone / L.job.units) * 100) + '% · ' + clockStr(L.clock, L.job.due)) : Math.round((S.farF || BT.kf(L.geo.far, S.t)) * 100) + '%';
+      xv.style.color = L.ws && S.wsU > S.wsCap ? 'var(--bad-ink)' : L.job && BT.jobLate(S) && (S.jobDoneT != null || S.t >= L.job.due) ? 'var(--bad-ink)' : ''; } }
   if (!isSb()) {
     const lis = document.querySelectorAll('#goalList li');
-    const met = [sv >= L.goal[0], sv >= L.goal[1], sv >= L.goal[1] && S.money >= L.moneyGoal];
+    const late = !!L.job && (S.jobDoneT == null ? S.t >= L.job.due : S.jobDoneT > L.job.due);
+    const met = [sv >= L.goal[0], sv >= L.goal[1] && !late, sv >= L.goal[1] && !late && S.money >= L.moneyGoal, !!L.job && S.jobDoneT != null && !late];
     lis.forEach((li, i) => li.classList.toggle('met', S.tot.success + S.tot.lost > 0 && met[i]));
   }
 }
@@ -2199,7 +2680,7 @@ function renderInspNow(force){
   } else {
     const chip = `<span class="chip ${c.state}">${esc(t('st_' + c.state))}</span>`;
     let extra = type === 'cache' ? `<dt>${esc(t('k_hit'))}</dt><dd id="iv-hit"></dd>` : type === 'queue' ? `<dt>${esc(t('k_buf'))}</dt><dd id="iv-buf"></dd>` : type === 'cdn' ? `<dt>${esc(t('k_edge'))}</dt><dd id="iv-edge"></dd>` : '';
-    if (type === 'server') { extra += `<dt>${esc(t('k_pool'))}</dt><dd id="iv-pool"></dd>`; if (S.level.deploy) extra += `<dt>${esc(t('k_ver'))}</dt><dd id="iv-ver"></dd>`; }
+    if (type === 'server') { if (S.level.ws) extra += `<dt>${esc(t('k_conn'))}</dt><dd id="iv-conn"></dd>`; extra += `<dt>${esc(t('k_pool'))}</dt><dd id="iv-pool"></dd>`; if (S.level.deploy) extra += `<dt>${esc(t('k_ver'))}</dt><dd id="iv-ver"></dd>`; }
     const qrow = ['server', 'db', 'replica', 'shard'].includes(type) ? `<dt>${esc(t('k_queue'))}</dt><dd id="iv-q"></dd><dt>${esc(t('k_lat'))}</dt><dd id="iv-lat"></dd>` : '';
     const canRm = BT.canRemove(S, sel);
     const upBtn = up == null ? `<button class="btn wide" type="button" disabled>${esc(t('maxed'))}</button>`
@@ -2310,24 +2791,33 @@ function closeModal(){
 }
 function peakText(L){
   if (L.viral) return t('peakUnknown');
-  const pk = Math.max(...(L.traffic || [[0, 0]]).map(x => x[1])) + Math.max(0, ...(L.bots || [[0, 0]]).map(x => x[1]));
+  const pk = (Math.max(...(L.traffic || [[0, 0]]).map(x => x[1])) + Math.max(0, ...(L.bots || [[0, 0]]).map(x => x[1]))) * (L.crowd || 1);
   return '~' + fmtK(pk) + ' ' + t('u_req');
 }
 function goalsHTML(L){
-  return `<ol class="tk-goals"><li><span class="s">★</span><span>${esc(t(gk(L, 'goal1'), { a:L.goal[0] * 100 + '%' }))}</span></li><li><span class="s">★★</span><span>${esc(t(gk(L, 'goal2'), { b:L.goal[1] * 100 + '%' }))}</span></li><li><span class="s">★★★</span><span>${esc(t('goal3', { m:fmt$(L.moneyGoal) }))}</span></li></ol>`;
+  return `<ol class="tk-goals"><li><span class="s">★</span><span>${esc(t(gk(L, 'goal1'), { a:L.goal[0] * 100 + '%' }))}</span></li><li><span class="s">★★</span><span>${esc(t(gk(L, 'goal2'), { b:L.goal[1] * 100 + '%' }))}</span></li><li><span class="s">★★★</span><span>${esc(t('goal3', { m:fmt$(L.moneyGoal) }))}</span></li>${L.job ? `<li><span class="s">!</span><span>${esc(t('goalJob', { c: clockStr(L.clock, L.job.due) }))}</span></li>` : ''}</ol>`;
 }
 function showBriefing(){
   const L = S.level, n = lvlNum(L.id);
   modal(`<div class="tk-head"><span>${esc(t('ticket'))} · BT-${n}</span><span class="tk-pri">P1</span></div>
-    <h2 id="mTitle">${esc(t('L_' + L.id + '_t'))}</h2>
+    <h2 id="mTitle">${esc(modeTitle())}</h2>${L.ch ? `<p class="ch-banner">${esc(t('chOn', { c: t('ch_' + L.ch) }))}</p>` : ''}
     <p class="tk-story">${esc(t('L_' + L.id + '_story'))}</p>
     <dl class="tk-grid"><div><dt>${esc(t('when'))}</dt><dd>${clockStr(L.clock, 0)}</dd></div><div><dt>${esc(t('peak'))}</dt><dd>${esc(peakText(L))}</dd></div><div><dt>${esc(t('budget'))}</dt><dd>${fmt$(L.money)}</dd></div></dl>
-    ${L.newSlots || L.newPolicies ? `<h3>${esc(t('newTitle'))}</h3><ul class="tk-new">${(L.newSlots || []).map(ty => `<li><strong>${esc(t('n_' + ty))}</strong><span>${esc(t('d_' + ty))}</span>${chipHTML(TYPE_TERM[ty])}</li>`).join('')}${(L.newPolicies || []).map(k => `<li><strong>${esc(t('pol_' + k))}</strong><span>${esc(t('pold_' + k))}</span>${POL_TERM[k] ? chipHTML(POL_TERM[k]) : ''}</li>`).join('')}</ul>` : ''}
+    ${L.newSlots || L.newPolicies ? `<h3>${esc(t('newTitle'))}</h3><ul class="tk-new">${(L.newSlots || []).filter(ty => !(L.ch === 'nocache' && ty === 'cache')).map(ty => `<li><strong>${esc(t('n_' + ty))}</strong><span>${esc(t('d_' + ty))}</span>${chipHTML(TYPE_TERM[ty])}</li>`).join('')}${(L.newPolicies || []).map(k => `<li><strong>${esc(t('pol_' + k))}</strong><span>${esc(t('pold_' + k))}</span>${POL_TERM[k] ? chipHTML(POL_TERM[k]) : ''}</li>`).join('')}</ul>` : ''}
+    ${L.gen ? `<h3>${esc(t('threatsTitle'))}</h3><ul class="th-list">${L.threats.map(k => `<li><strong>${esc(t('th_' + k))}</strong><span>${esc(t('thd_' + k))}</span>${chipHTML(TH_TERM[k])}</li>`).join('')}</ul>` : ''}
+    ${L.id === 'oncall' && S.perks.length ? `<h3>${esc(t('perksHave'))}</h3><p>${esc(S.perks.map(k => t('pk_' + k)).join(' · '))}${S.freePol ? ' · ' + esc(t('freePolicy', { p: t('pol_' + S.freePol) })) : ''}</p>` : ''}
     <h3>${esc(t('goals'))}</h3>${goalsHTML(L)}
+    ${chBriefHTML(L)}
     <div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('back'))}</button><button class="btn primary" type="button" data-act="close">${esc(t('startBuild'))}</button></div>`, 'brief');
 }
+function modeTitle(){ const L = S.level; return L.id === 'daily' ? t('L_daily_t') + ' ' + t('dailyN', { n: S.day || dayNum() }) + ' · ' + dayDate(S.day || dayNum()) : L.id === 'oncall' ? t('L_oncall_t') + ' · ' + t('shiftTitle', { n: S.shift }) : t('L_' + L.id + '_t'); }
+function chBriefHTML(L){
+  if (L.gen || L.ch || !BT.CH_OK[L.id]) return '';
+  if ((prog.stars[L.id] || 0) < 1) return `<h3>${esc(t('challenges'))}</h3><p class="muted">${esc(t('chLocked'))}</p>`;
+  return `<h3>${esc(t('challenges'))}</h3><p class="muted">${esc(t('chIntro'))}</p><ul class="ch-list">${BT.CH_OK[L.id].map(c => `<li><button class="ch-btn" type="button" data-act="ch:${c}"><b>${esc(t('ch_' + c))}</b><span>${esc(t('chd_' + c))}</span>${prog.ch[L.id] && prog.ch[L.id][c] ? `<em>✓ ${esc(t('chDone'))}</em>` : ''}</button></li>`).join('')}</ul>`;
+}
 function pickEvents(log){
-  const want = { n_notice:3, n_menu:3, n_photo:3, n_open:3, n_sale:3, n_wave:3, n_attack:3, n_evade:3, n_spike:2, cacheRestart:3, crash:2, bankrupt:3, retry:1, low:1, overload:0, recover:0,
+  const want = { n_live:3, n_launch:3, jobStart:3, jobDone:3, jobDoneLate:3, jobLate:3, prioOn:1, prioOff:0, n_rush:3, n_notice:3, n_menu:3, n_photo:3, n_open:3, n_sale:3, n_wave:3, n_attack:3, n_evade:3, n_spike:2, cacheRestart:3, crash:2, bankrupt:3, retry:1, low:1, overload:0, recover:0,
     n_exam:3, n_slow:3, n_slowEnd:2, deploy:3, deployCanary:3, autoRollback:3, rbStart:2, rbDone:2, brkOpen:2, brkClose:1, scaleOut:1, scaleIn:0, n_drop:3, n_bots:3, degradeOn:1, degradeOff:0,
     n_deadline:3, n_regrade:3, stampede:3, staleWarn:1, ttlShort:1, ttlLong:0, zoneDown:3, zoneUp:2, failover:3 };
   const seen = new Set(), list = [];
@@ -2350,21 +2840,22 @@ function showPostmortem(){
   if (fresh) S.reported = true;
   running = false; syncToolbar();
   const L = S.level, g = BT.grade(S), n = lvlNum(L.id);
-  if (!isSb() && S.over) { if (g.stars > (prog.stars[L.id] || 0)) { prog.stars[L.id] = g.stars; saveProg(); } }
+  if (!isSb() && S.over && !L.gen && !L.ch) { if (g.stars > (prog.stars[L.id] || 0)) { prog.stars[L.id] = g.stars; saveProg(); } }
+  const md = fresh ? recordMode(g) : (S.modeRes || {}); if (fresh) S.modeRes = md;
   const res = S.over === 'bankrupt' ? ['bad', 'r_bankrupt'] : g.stars >= 2 ? ['good', 'r_survived'] : g.stars === 1 ? ['warn', 'r_partial'] : ['bad', 'r_outage'];
   const causes = BT.diagnose(S), ev = pickEvents(S.log);
   let miss = '';
   if (S.over !== 'bankrupt' && !isSb()) { const v = fmtPct(g.served);
-    if (g.stars === 0) miss = t(gk(L, 'miss0'), { a:L.goal[0] * 100 + '%', v }); else if (g.stars === 1) miss = t(gk(L, 'miss1'), { b:L.goal[1] * 100 + '%', v }); else if (g.stars === 2) miss = t('miss2', { m:fmt$(L.moneyGoal), v:fmt$(g.money) }); }
-  if (fresh) { newAch = []; checkAch(g); sfx(g.stars >= 2 ? 'win' : 'lose'); for (let i = 0; i < g.stars; i++) setTimeout(() => sfx('star' + i), 300 + i * 350); tutEnd(); }
-  const byMsg = L.tutorial && g.stars >= 1 ? t('tu_done') : S.over === 'bankrupt' ? t('by_bankrupt') : g.stars === 2 && g.served >= L.goal[1] ? t('by_money') : g.stars >= 2 ? t('by_win') : g.stars === 1 ? t('by_partial') : t('by_lose');
-  const nextL = BT.LEVELS[levelIdx(L.id) + 1], showNext = g.stars >= 1 && nextL && nextL.id !== 'sandbox';
-  const badK = { crash:1, bankrupt:1, cacheRestart:1, n_evade:1, deploy:1, n_slow:1, brkOpen:1, stampede:1, staleWarn:1, zoneDown:1 };
+    if (g.stars === 0) miss = t(gk(L, 'miss0'), { a:L.goal[0] * 100 + '%', v }); else if (g.stars === 1) miss = BT.jobLate(S) ? t('missJob', { c: clockStr(L.clock, L.job.due) }) : t(gk(L, 'miss1'), { b:L.goal[1] * 100 + '%', v }); else if (g.stars === 2) miss = t('miss2', { m:fmt$(L.moneyGoal), v:fmt$(g.money) }); }
+  if (fresh) { checkAch(g); sfx(g.stars >= 2 ? 'win' : 'lose'); for (let i = 0; i < g.stars; i++) setTimeout(() => sfx('star' + i), 300 + i * 350); tutEnd(); }
+  const byMsg = L.tutorial && g.stars >= 1 ? t('tu_done') : S.over === 'bankrupt' ? t('by_bankrupt') : g.stars === 1 && BT.jobLate(S) ? t('by_jobLate') : g.stars === 2 && g.served >= L.goal[1] ? t('by_money') : g.stars >= 2 ? t('by_win') : g.stars === 1 ? t('by_partial') : t('by_lose');
+  const nextL = L.gen ? null : BT.LEVELS[levelIdx(L.id) + 1], showNext = g.stars >= 1 && nextL && nextL.id !== 'sandbox';
+  const badK = { jobLate:1, jobDoneLate:1, crash:1, bankrupt:1, cacheRestart:1, n_evade:1, deploy:1, n_slow:1, brkOpen:1, stampede:1, staleWarn:1, zoneDown:1 };
   modal(`<div class="tk-head"><span>${esc(t('pmTitle'))} · BT-${n}</span><span>${clockStr(L.clock, S.t)}</span></div>
-    <h2 id="mTitle">${esc(t('L_' + L.id + '_t'))}</h2>
+    <h2 id="mTitle">${esc(modeTitle())}</h2>${L.ch ? `<p class="ch-banner">${esc(t('chOn', { c: t('ch_' + L.ch) }))}</p>` : ''}
     <div class="pm-result"><span class="stamp ${res[0]}">${esc(t(res[1]))}</span><span class="pm-stars" role="img" aria-label="${g.stars} / 3">${starsAnim(g.stars)}</span></div>
     ${miss ? `<p class="miss">${esc(miss)}</p>` : ''}
-    <p class="pm-note">${esc(byMsg)}</p>
+    <p class="pm-note">${esc(byMsg)}</p>${md.html || ''}
     ${newAch.length ? `<h3>${esc(t('newBadge'))}</h3><ul class="badges pm-badges">${newAch.map(id => badgeHTML(id, true)).join('')}</ul>` : ''}
     <dl class="pm-grid">
       <div><dt>${esc(t(L.gradeBy === 'req' ? 'm_servedReq' : L.gradeBy === 'fresh' ? 'm_servedFresh' : 'm_served'))}</dt><dd>${fmtPct(g.served)}</dd></div>
@@ -2381,7 +2872,42 @@ function showPostmortem(){
     ${causes.map(c => `<div class="cause"><p>${esc(t('c_' + c))}</p><p>${esc(t(c === 'clean' && g.stars === 3 ? 't_clean3' : 't_' + c))}</p></div>`).join('')}
     <h3>${esc(t('timeline'))}</h3>
     ${ev.length ? `<ol class="tl">${ev.map(e => `<li class="${badK[e.k] ? 'bad' : ''}"><time>${clockStr(L.clock, e.t)}</time><span>${esc(t('ev_' + e.k, { c: e.slots ? e.slots.map(compName).join(', ') : '' }))}</span></li>`).join('')}</ol>` : `<p class="muted">${esc(t('noEvents'))}</p>`}
-    <div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('levels'))}</button><button class="btn" type="button" data-act="fresh">${esc(t('freshStart'))}</button><button class="btn${showNext ? '' : ' primary'}" type="button" data-act="retry">${esc(t('retrySame'))}</button>${showNext ? `<button class="btn primary" type="button" data-act="next">${esc(t('next'))}</button>` : ''}</div>`, 'pm');
+    ${L.id === 'oncall' ? `<div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('levels'))}</button>${S.over && g.stars >= 1 ? `<button class="btn primary" type="button" data-act="ocNext">${esc(t('nextShift'))}</button>` : `<button class="btn primary" type="button" data-act="newRun">${esc(t('newRun'))}</button>`}</div>`
+    : `<div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('levels'))}</button><button class="btn" type="button" data-act="fresh">${esc(t('freshStart'))}</button><button class="btn${showNext ? '' : ' primary'}" type="button" data-act="retry">${esc(t('retrySame'))}</button>${showNext ? `<button class="btn primary" type="button" data-act="next">${esc(t('next'))}</button>` : ''}</div>`}`, 'pm');
+}
+const SITE = 'https://kraewon7422.github.io/backend-tycoon/';
+function shareText(lines){ return lines.concat([SITE]).join('\n'); }
+function shareHTML(txt){ return `<label class="cap" for="shareBox">${esc(t('shareLabel'))}</label><textarea class="share" id="shareBox" readonly rows="4">${esc(txt)}</textarea><div class="m-actions"><button class="btn" type="button" data-act="share">${esc(t('share'))}</button></div>`; }
+// saves what a finished daily / on-call / challenge game means, and returns the extra lines for its report
+function recordMode(g){
+  const L = S.level, st = '★'.repeat(g.stars) + '☆'.repeat(3 - g.stars);
+  if (L.id === 'daily') {
+    const n = S.day || dayNum(), d = prog.daily;
+    if (!d[n]) { d.streak = d.last === n - 1 ? (d.streak || 1) + 1 : d.last === n ? (d.streak || 1) : 1; d.last = n; }
+    const best = d[n]; if (!best || g.stars > best.stars || (g.stars === best.stars && g.served > best.served)) d[n] = { stars:g.stars, served:g.served, money:Math.round(g.money) };
+    saveProg(); if ((d.streak || 0) >= 3) award('streak');
+    const b = d[n], txt = shareText([`Backend Tycoon · ${t('L_daily_t')} #${n} (${dayDate(n)})`, `${'★'.repeat(b.stars) + '☆'.repeat(3 - b.stars)} ${fmtPct(b.served)} · ${fmt$(b.money)}`, L.threats.map(k => t('th_' + k)).join(' · ')]);
+    return { html: `<p class="pm-mode">${esc(t('dailyBest', { s: '★'.repeat(b.stars) + '☆'.repeat(3 - b.stars), k: d.streak || 1 }))}</p>` + shareHTML(txt) };
+  }
+  if (L.id === 'oncall') {
+    const n = S.shift, ok = !!S.over && g.stars >= 1, reached = ok ? n : n - 1;
+    if (reached > (prog.oc.best || 0)) { prog.oc.best = reached; saveProg(); }
+    if (reached >= 8) award('veteran');
+    if (ok) return { html: `<p class="pm-mode">${esc(t('shiftOk', { n }))}</p>` };
+    const txt = shareText([`Backend Tycoon · ${t('L_oncall_t')}`, `${t('runOver', { n })} · ${t('ocRecord', { n: prog.oc.best || reached })}`, (S.perks || []).map(k => t('pk_' + k)).join(' · ')].filter(Boolean));
+    return { html: `<p class="pm-mode">${esc(t('runOver', { n }))} · ${esc(t('ocRecord', { n: prog.oc.best || reached }))}</p>` + shareHTML(txt) };
+  }
+  if (L.ch) {
+    if (g.stars >= 2) { (prog.ch[L.id] = prog.ch[L.id] || {})[L.ch] = 1; saveProg(); if (chCount() >= 5) award('hardy'); }
+    return { html: `<p class="pm-mode">${esc(t(g.stars >= 2 ? 'chCleared' : 'chMissed'))}</p>` };
+  }
+  void st; return {};
+}
+function showPerks(){
+  const nx = oc.n + 1, choices = BT.perkChoices((oc.seed + nx) >>> 0, S);
+  modal(`<div class="tk-head"><span>${esc(t('pickTitle'))}</span><span>${esc(t('shiftTitle', { n: nx }))}</span></div>
+    <h2 id="mTitle">${esc(t('pickPerk', { n: nx }))}</h2>
+    <ul class="perk-list">${choices.map(k => `<li><button class="perk-btn" type="button" data-act="perk:${k}"><b>${esc(t('pk_' + k))}</b><span>${esc(t('pkd_' + k))}</span></button></li>`).join('')}</ul>`, 'perk');
 }
 function showMenu(){
   if (modalKind !== 'menu') menuResume = !!(S && S.started && !S.over && running);
@@ -2424,14 +2950,21 @@ function act(a){
   else if (a === 'tutNext') { const st = tut.list && tut.list[tut.i]; if (st && st.next && tut.shownAt === tut.i) tutAdvance(); }
   else if (a === 'tutSkip') { const held = tut.hold; tutEnd(); if (held && S && S.started && !S.over) { running = true; syncToolbar(); } }
   else if (a === 'levels') showTitle();
-  else if (a === 'restart' || a === 'retry') { if (S) { const keep = S.prep.slice(); startLevel(S.level.id, false); for (const [x, k] of keep) { if (x === 'build') BT.build(S, k); else if (x === 'upgrade') BT.upgrade(S, k); else if (x === 'remove') BT.remove(S, k); else if (x === 'backoff') BT.buyBackoff(S); else if (x === 'policy') BT.buyPolicy(S, k); S.prep.push([x, k]); } renderInsp(true); renderClient(true); edgeSig = ''; } }
-  else if (a === 'fresh') { if (S) startLevel(S.level.id, false); }
-  else if (a === 'next') { const nx = BT.LEVELS[levelIdx(S.level.id) + 1]; if (nx) startLevel(nx.id, true); }
+  else if ((a === 'restart' || a === 'retry' || a === 'fresh') && S && S.level.id === 'oncall' && S.over) showPostmortem(); // a finished shift cannot be replayed
+  else if (a === 'restart' || a === 'retry') { if (S) { const keep = S.prep.slice(), d = S.day; startLevel(S.level.id, false, make ? make() : null); S.day = d; for (const [x, k] of keep) { if (x === 'build') BT.build(S, k); else if (x === 'upgrade') BT.upgrade(S, k); else if (x === 'remove') BT.remove(S, k); else if (x === 'backoff') BT.buyBackoff(S); else if (x === 'policy') BT.buyPolicy(S, k); S.prep.push([x, k]); } renderInsp(true); renderClient(true); edgeSig = ''; } }
+  else if (a === 'fresh') { if (S) { const d = S.day; startLevel(S.level.id, false, make ? make() : null); S.day = d; } }
+  else if (a.startsWith('ch:') && S) startChallenge(S.level.id, a.slice(3));
+  else if (a === 'ocNext' && S && S.over) showPerks();
+  else if (a.startsWith('perk:') && S && S.over) { oc.prev = S; oc.n++; oc.perk = a.slice(5); make = shiftMaker(); startLevel('oncall', true, make()); }
+  else if (a === 'newRun') startOncall();
+  else if (a === 'share') { const ta = $('#shareBox'); if (ta) { const done = () => pushToast(t('copied'), 'ok'); if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(ta.value).then(done, () => { ta.select(); document.execCommand('copy'); done(); }); else { ta.select(); document.execCommand('copy'); done(); } } }
+  else if (a === 'next') { const nx = S.level.gen ? null : BT.LEVELS[levelIdx(S.level.id) + 1]; if (nx) startLevel(nx.id, true); }
   else if (a === 'lang') setLang(lang === 'en' ? 'ko' : 'en');
   if (S) { updateHud(); updateMission(); }
 }
 document.addEventListener('click', e => {
   const lv = e.target.closest('[data-level]'); if (lv && !lv.disabled) { startLevel(lv.dataset.level, true); return; }
+  const mo = e.target.closest('[data-mode]'); if (mo && !mo.disabled) { if (mo.dataset.mode === 'daily') startDaily(); else startOncall(); return; }
   const tm = e.target.closest('[data-term]');
   if (tm) { const fromBook = !!tm.dataset.book || modalKind === 'book' || (modalKind === 'term' && termFromBook); if (modalKind === 'brief') termBack = true; else if (modalKind !== 'term') termBack = false; if ($('#modal').hidden) pauseForTerm(); showTerm(tm.dataset.term, fromBook); return; }
   const b = e.target.closest('[data-act]'); if (!b || b.disabled) return;
@@ -2442,7 +2975,7 @@ document.addEventListener('click', e => {
   }
   act(k);
 });
-$('#modal').addEventListener('click', e => { if (e.target.id === 'modal' && modalKind !== 'pm' && modalKind !== 'brief') act('close'); });
+$('#modal').addEventListener('click', e => { if (e.target.id === 'modal' && modalKind !== 'pm' && modalKind !== 'brief' && modalKind !== 'perk') act('close'); });
 $('#btnPlay').addEventListener('click', onPlay);
 $('#btnRestart').addEventListener('click', () => act('restart'));
 $('#btnMenu').addEventListener('click', showMenu);
@@ -2452,7 +2985,7 @@ $('#tLang').addEventListener('click', () => setLang(lang === 'en' ? 'ko' : 'en')
 $('#speedSeg').addEventListener('click', e => { const b = e.target.closest('[data-speed]'); if (b) setSpeed(+b.dataset.speed); });
 document.addEventListener('keydown', e => {
   if (e.target.matches('input, textarea, select')) return;
-  if (!$('#modal').hidden) { if (e.key === 'Escape' && modalKind !== 'pm') act('close'); return; }
+  if (!$('#modal').hidden) { if (e.key === 'Escape' && modalKind !== 'pm' && modalKind !== 'perk') act('close'); return; }
   if (!S || $('#game').hidden) return;
   if (e.key === ' ' && !e.target.closest('button, summary, a, [role="button"]')) { e.preventDefault(); onPlay(); }
   else if (e.key === '1' || e.key === '2' || e.key === '3') setSpeed([1, 2, 4][+e.key - 1]);
@@ -2470,8 +3003,8 @@ const PAL = { paper:'oklch(97.6% 0.009 85)', card:'oklch(97.6% 0.009 85)', paper
 const A = (c, a) => c.replace(')', ` / ${a})`);
 const MONO = getComputedStyle(document.documentElement).getPropertyValue('--mono').trim() || 'monospace';
 const LAY = {
-  land:{ W:1000, H:560, port:false, pos:{ cdn:[72,130], inet:[72,280], lim:[215,280], lb:[355,280], s0:[525,80], s1:[525,160], s2:[525,240], s3:[525,320], s4:[525,400], s5:[525,480], cache:[720,170], mq:[720,390], db:[885,280], r0:[885,120], r1:[885,440], db2:[885,440], stby:[885,440] } },
-  port:{ W:420, H:790, port:true, pos:{ cdn:[70,140], inet:[210,46], lim:[210,140], lb:[210,232], s0:[35,338], s1:[105,338], s2:[175,338], s3:[245,338], s4:[315,338], s5:[385,338], cache:[105,500], mq:[315,500], db:[210,620], r0:[72,735], r1:[348,735], db2:[348,735], stby:[348,735] } },
+  land:{ W:1000, H:560, port:false, pos:{ cdn:[72,130], inet:[72,280], lim:[215,280], lb:[355,280], s0:[525,80], s1:[525,160], s2:[525,240], s3:[525,320], s4:[525,400], s5:[525,480], cache:[720,170], mq:[720,390], db:[885,280], r0:[885,120], r1:[885,440], db2:[885,440], stby:[885,440], ps:[885,120], wk:[885,440], rg:[72,430] } },
+  port:{ W:420, H:790, port:true, pos:{ cdn:[70,140], inet:[210,46], lim:[210,140], lb:[210,232], s0:[35,338], s1:[105,338], s2:[175,338], s3:[245,338], s4:[315,338], s5:[385,338], cache:[105,500], mq:[315,500], db:[210,620], r0:[72,735], r1:[348,735], db2:[348,735], stby:[348,735], ps:[72,735], wk:[348,735], rg:[350,140] } },
 };
 let lay = LAY.land, scale = 1, offX = 0, offY = 0, cssW = 0, cssH = 0, dpr = 1;
 function boxSize(k){
@@ -2495,6 +3028,9 @@ addEventListener('resize', () => { if (S) { resizeBoard(); drawCharts(true); } }
 const anchor = (k, side) => { const [x, y] = lay.pos[k], [w, h] = boxSize(k); return side === 'R' ? [x + w / 2, y] : side === 'L' ? [x - w / 2, y] : side === 'T' ? [x, y - h / 2] : [x, y + h / 2]; };
 function edgePts(from, to){
   const ty = BT.SLOT_TYPE[to], fty = BT.SLOT_TYPE[from];
+  if (to === 'rg') { if (!lay.port) return [anchor('inet', 'B'), anchor('rg', 'T')]; const a = anchor('inet', 'R'), b = anchor('rg', 'T'); return [a, [b[0], a[1]], b]; }
+  if (from === 'wk') { if (!lay.port) return [anchor('wk', 'T'), anchor('db', 'B')]; const a = anchor('wk', 'T'), b = anchor('db', 'R'); return [a, [a[0], b[1]], b]; }
+  if (to === 'wk') { if (!lay.port) { const a = anchor('mq', 'R'), b = anchor('wk', 'L'); return [a, [812, a[1]], [812, b[1]], b]; } const a = anchor('mq', 'B'); return [a, [a[0], 690], [anchor('wk', 'T')[0], 690], anchor('wk', 'T')]; }
   if (to === 'cdn') { // the CDN answers at the edge, before anything of yours
     if (!lay.port) { const a = anchor('inet', 'T'); return [a, [a[0], anchor('cdn', 'B')[1]]]; }
     const a = anchor('inet', 'L'), b = anchor('cdn', 'T'); return [a, [b[0], a[1]], b];
@@ -2512,7 +3048,7 @@ function edgePts(from, to){
   if (ty === 'server') { const b = anchor(to, 'T'); if (from !== 'lb' && visibleSlot('lb')) return [a, [a[0], a[1] + 14], [300, a[1] + 14], [300, 288], [b[0], 288], b]; return [a, [a[0], 288], [b[0], 288], b]; }
   if (to === 'lb' && from === 'inet' && visibleSlot('lim')) { const b = anchor('lb', 'T'); return [a, [a[0], a[1] + 14], [300, a[1] + 14], [300, 200], [b[0], 200], b]; }
   if (fty === 'server') {
-    if (ty === 'replica') { const xr = to === 'r0' ? 22 : 398, b = anchor(to, 'T'); return [a, [a[0], 425], [xr, 425], [xr, b[1]]]; }
+    if (ty === 'replica' || ty === 'broker') { const xr = to === 'r0' || to === 'ps' ? 22 : 398, b = anchor(to, 'T'); return [a, [a[0], 425], [xr, 425], [xr, b[1]]]; }
     const b = anchor(to, 'T'); return [a, [a[0], 425], [b[0], 425], b];
   }
   if (from === 'cache') {
@@ -2536,6 +3072,9 @@ function structEdges(){
   for (const s of srv) { if (C.cache) out.push([s, 'cache']); if (C.mq) out.push([s, 'mq']); out.push([s, 'db']); if (d2) out.push([s, 'db2']); if (!C.cache) for (const r of reps) out.push([s, r]); }
   if (C.cache) { out.push(['cache', 'db']); if (d2) out.push(['cache', 'db2']); for (const r of reps) out.push(['cache', r]); }
   if (C.mq) out.push(['mq', 'db']);
+  if (C.rg) out.push(['inet', 'rg']);
+  if (C.ps) for (const s of srv) out.push([s, 'ps']);
+  if (C.wk) { if (C.mq) out.push(['mq', 'wk']); out.push(['wk', 'db']); }
   edges = out.map(([a, b]) => { const pts = edgePts(a, b), seg = []; let len = 0; for (let i = 1; i < pts.length; i++) { const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); seg.push(l); len += l; } return { key:a + '>' + b, to:b, pts, seg, len }; });
   const live = new Set(edges); for (let i = dots.length - 1; i >= 0; i--) if (!live.has(dots[i].e)) dots.splice(i, 1);
   return edges;
@@ -2621,18 +3160,20 @@ function drawSlot(k){
   if (c.state === 'boot') { v = compact ? c.timer.toFixed(1) + 's' : t('w_boot') + ' ' + c.timer.toFixed(1) + 's'; col = PAL.warnInk; }
   else if (c.state === 'down') { v = compact ? c.timer.toFixed(1) + 's' : t('w_down') + ' ' + c.timer.toFixed(1) + 's'; col = PAL.badInk; }
   else if (c.type === 'standby') { v = t('w_ready'); col = PAL.ok; }
-  else { v = S.started ? (c.util > 9.99 ? '999%+' : Math.round(c.util * 100) + '%') : '—'; col = S.started ? utilColor(c.util) : PAL.ink2; }
+  else { v = S.started ? (c.util > 9.99 ? '999%+' : Math.round(c.util * 100) + '%') : '—'; col = S.started ? (k === 'wk' ? PAL.ink : utilColor(c.util)) : PAL.ink2; } // workers are meant to run flat out
   text(v, compact ? x : l + 8, compact ? y + 6 : tp + 37, F(700, compact ? 15 : 17), col, compact ? 'center' : 'left');
   if (!compact && c.state === 'up' && S.started) {
     let sub = '';
     if (ty === 'cache') sub = t('w_hit') + ' ' + Math.round(c.h * 100) + '%';
     else if (ty === 'cdn') sub = fmtK(c.hits || 0) + ' ' + t('u_req');
     else if (ty === 'queue') sub = t('w_buf') + ' ' + fmtK(c.buf);
+    else if (ty === 'server' && S.level.ws) sub = fmtK(c.conn || 0) + ' ' + t('w_conn');
+    else if (ty === 'worker') sub = fmtK(S.jobRate || 0) + '/s';
     else if (c.qLen > 0.5) sub = t('w_q') + ' ' + fmtK(c.qLen);
     if (sub) text(sub, l + w - 8, tp + 37, F(600, 11), ty === 'queue' && c.buf > 1 ? PAL.ok : PAL.ink2, 'right');
   }
   // load bar
-  if (S.started && c.state === 'up') { cx.fillStyle = A(PAL.ink, 0.1); cx.fillRect(l + 1, tp + h - 6, w - 2, 5); cx.fillStyle = c.util >= 1 ? PAL.bad : c.util >= 0.7 ? PAL.warn : PAL.ok; cx.fillRect(l + 1, tp + h - 6, (w - 2) * Math.min(1, c.util), 5); }
+  if (S.started && c.state === 'up') { cx.fillStyle = A(PAL.ink, 0.1); cx.fillRect(l + 1, tp + h - 6, w - 2, 5); cx.fillStyle = k === 'wk' ? PAL.ok : c.util >= 1 ? PAL.bad : c.util >= 0.7 ? PAL.warn : PAL.ok; cx.fillRect(l + 1, tp + h - 6, (w - 2) * Math.min(1, c.util), 5); }
 }
 function drawInet(){
   const [x, y] = lay.pos.inet, [w, h] = boxSize('inet'), l = x - w / 2, tp = y - h / 2, mono = MONO;
@@ -2677,6 +3218,8 @@ function drawStatusTags(){
     const [x, y] = lay.pos[k], [, h] = boxSize(k);
     pill(x, y - h / 2 - 11, t('w_stale', { p: Math.round(c.staleF * 100) + '%' }), c.staleF > 0.1 ? PAL.bad : PAL.warn, c.staleF > 0.1 ? PAL.paper : PAL.ink);
   }
+  if (L.job && S.started) { const k = C.wk ? 'wk' : 'mq', [x, y] = lay.pos[k], [, h] = boxSize(k), late = S.t >= L.job.due && S.jobDoneT == null; pill(x, y + h / 2 + 13, late ? t('w_late') : t('w_job', { p: Math.floor(Math.min(1, S.jobDone / L.job.units) * 100) + '%' }), late ? PAL.bad : S.jobDoneT != null ? PAL.good : PAL.ink, PAL.paper); }
+  if (C.rg && !S.geodns) { const [x, y] = lay.pos.rg, [, h] = boxSize('rg'); pill(x, y + h / 2 + 13, t('w_geo'), PAL.warn, PAL.ink); }
   if (C.stby && S.foT > 0) { const [x, y] = lay.pos.stby, [, h] = boxSize('stby'); pill(x, y - h / 2 - 11, t('w_fo', { s: Math.max(0, BT.FAILOVER - S.foT).toFixed(1) }), PAL.warn, PAL.ink); }
   for (const s of BT.SERVERS) {
     const c = C[s]; if (!c) continue;
@@ -2827,16 +3370,16 @@ cv.addEventListener('keydown', e => {
 
 // ================= term cards, guide box, tutorial, badges =================
 // ---- term cards ----
-const TERM_IDS = ['request', 'rps', 'server', 'capacity', 'latency', 'p99', 'timeout', 'retry', 'backoff', 'lb', 'health', 'scale', 'cache', 'coldcache', 'readwrite', 'db', 'mq', 'lock', 'limiter', 'ddos', 'replica', 'cdn', 'pool', 'breaker', 'degrade', 'autoscale', 'canary', 'idem', 'shard', 'hotkey', 'replag', 'ttl', 'stampede', 'coalesce', 'ryw', 'zone', 'spof', 'failover', 'slo'];
+const TERM_IDS = ['request', 'rps', 'server', 'capacity', 'latency', 'p99', 'timeout', 'retry', 'backoff', 'lb', 'health', 'scale', 'cache', 'coldcache', 'readwrite', 'db', 'mq', 'lock', 'limiter', 'ddos', 'replica', 'cdn', 'pool', 'breaker', 'degrade', 'autoscale', 'canary', 'idem', 'shard', 'hotkey', 'replag', 'ttl', 'stampede', 'coalesce', 'ryw', 'zone', 'spof', 'failover', 'slo', 'websocket', 'pubsub', 'bgjob', 'priority', 'region', 'geodns'];
 const TERM_REL = { request:['rps'], rps:['capacity'], server:['capacity', 'scale'], capacity:['latency'], latency:['p99', 'timeout'], p99:['latency'], timeout:['retry'], retry:['backoff'], backoff:['retry'],
   lb:['health', 'scale'], health:['lb'], scale:['lb'], cache:['coldcache', 'readwrite'], coldcache:['cache'], readwrite:['cache', 'mq', 'replica'], db:['readwrite', 'replica'], mq:['readwrite', 'lock'], lock:['mq'],
   limiter:['ddos'], ddos:['limiter', 'cache'], replica:['readwrite', 'db'],
   cdn:['cache', 'scale'], pool:['db', 'breaker'], breaker:['pool', 'timeout'], degrade:['breaker', 'capacity'], autoscale:['scale', 'capacity'], canary:['health', 'p99'], idem:['retry', 'readwrite'],
   shard:['hotkey', 'db'], hotkey:['shard'], replag:['replica', 'ryw'], ttl:['cache', 'stampede'], stampede:['coalesce', 'ttl'], coalesce:['stampede'], ryw:['replag'],
-  zone:['spof', 'failover'], spof:['zone', 'failover'], failover:['spof', 'health'], slo:['p99'] };
-const TYPE_TERM = { server:'server', lb:'lb', cache:'cache', queue:'mq', db:'db', replica:'replica', limiter:'limiter', cdn:'cdn', shard:'shard', standby:'failover' };
-const LEVEL_TERMS = { lunch:['request', 'rps'], reg:['readwrite', 'backoff'], ticket:['lock'], ddos:['ddos'], exam:['cdn'], slowdb:['pool'], deploy:['canary'], merch:['autoscale'], shard:['shard'], stale:['replag'], zone:['zone', 'spof'] };
-const POL_TERM = { backoff:'backoff', breaker:'breaker', idem:'idem', autoscale:'autoscale', canary:'canary', degrade:'degrade', shardkey:'hotkey', ttl:'ttl', ryw:'ryw', coalesce:'coalesce' };
+  zone:['spof', 'failover'], spof:['zone', 'failover'], failover:['spof', 'health'], slo:['p99'], websocket:['pubsub', 'capacity'], pubsub:['websocket'], bgjob:['mq', 'priority', 'idem'], priority:['bgjob'], region:['geodns', 'latency', 'replag'], geodns:['region', 'ttl'] };
+const TYPE_TERM = { server:'server', lb:'lb', cache:'cache', queue:'mq', db:'db', replica:'replica', limiter:'limiter', cdn:'cdn', shard:'shard', standby:'failover', broker:'pubsub', worker:'bgjob', region:'region' };
+const LEVEL_TERMS = { lunch:['request', 'rps'], reg:['readwrite', 'backoff'], ticket:['lock'], ddos:['ddos'], exam:['cdn'], slowdb:['pool'], deploy:['canary'], merch:['autoscale'], shard:['shard'], stale:['replag'], zone:['zone', 'spof'], chat:['websocket'], batch:['bgjob'], global:['region'] };
+const POL_TERM = { backoff:'backoff', breaker:'breaker', idem:'idem', autoscale:'autoscale', canary:'canary', degrade:'degrade', shardkey:'hotkey', ttl:'ttl', ryw:'ryw', coalesce:'coalesce', jobprio:'priority', geodns:'geodns' };
 let seenTerms; try { const v = JSON.parse(store.get('bt.terms') || '[]'); seenTerms = new Set(Array.isArray(v) ? v : []); } catch (e) { seenTerms = new Set(); }
 let termAuto = store.get('bt.termAuto') !== '0' && !Q.has('noterms'), termPaused = false, termFromBook = false;
 const announced = new Set(); // words the guide box already pointed at this session
@@ -2913,14 +3456,14 @@ function say(msg, o = {}){
 function hideByte(){ $('#byteBubble').hidden = true; byteHide = Infinity; }
 function byteTick(now){
   if (now > byteHide) hideByte();
-  if (S && lay) { const tl = !lay.port && ['r1', 'db2', 'stby'].some(k => visibleSlot(k)); const b = $('#byte'); if (b.classList.contains('tl') !== tl) b.classList.toggle('tl', tl); }
+  if (S && lay) { const tl = !lay.port && ['r1', 'db2', 'stby', 'wk', 'ps'].some(k => visibleSlot(k)); const b = $('#byte'); if (b.classList.contains('tl') !== tl) b.classList.toggle('tl', tl); }
   // a folded tutorial step can be opened again with the small "Show guide" button
   const showBtn = $('#byteBubble').hidden && tutActive();
   if ($('#byteAv').hidden === showBtn) $('#byteAv').hidden = !showBtn;
 }
 $('#byteX').addEventListener('click', () => { hideByte(); if (tutActive()) tut.folded = true; });
 $('#byteAv').addEventListener('click', () => { if (tutActive()) { tut.folded = false; tut.shownAt = -1; } });
-const RUSH = { n_menu:1, n_photo:1, n_open:1, n_sale:1, n_attack:1, n_wave:1, n_notice:1, n_spike:1, n_exam:1, n_drop:1, n_bots:1 };
+const RUSH = { n_live:1, n_launch:1, jobStart:1, n_rush:1, n_menu:1, n_photo:1, n_open:1, n_sale:1, n_attack:1, n_wave:1, n_notice:1, n_spike:1, n_exam:1, n_drop:1, n_bots:1 };
 // events on the board that bring up a new term
 function byteOnEvent(p){
   if (p.k === 'n_slow') wantTerm('pool');
@@ -2940,7 +3483,7 @@ function liveTerms(){
   if (!S.started) { if (!S.termsDone && $('#modal').hidden) { S.termsDone = true; (LEVEL_TERMS[S.level.id] || []).forEach(wantTerm); } return; }
   if (S.over) return;
   const h = S.hist[S.hist.length - 1]; if (!h) return;
-  if (BT.SLOTS.some(k => S.comps[k] && S.comps[k].util >= 0.9)) wantTerm('capacity');
+  if (BT.SLOTS.some(k => k !== 'wk' && S.comps[k] && S.comps[k].util >= 0.9)) wantTerm('capacity');
   if (h.p99 > 0.3) wantTerm('latency');
   if (h.p99 > 1) wantTerm('p99');
   if ((S.failBy.server || 0) > 1) wantTerm('timeout');
@@ -2977,6 +3520,9 @@ const LEVEL_TUT = {
   stale:[{ k:'mt_stale1', next:true, chips:['replag', 'ttl'] }, { k:'mt_stale2', dom:'#clientCard', next:true, chips:['ryw', 'stampede', 'coalesce'] }],
   zone:[{ k:'mt_zone1', next:true, chips:['zone', 'spof'] }, { k:'mt_zone2', target:'stby', wait:() => !!S.comps.stby || S.started, chips:['failover', 'slo'] }],
   merch:[{ k:'mt_merch1', dom:'#clientCard', next:true, chips:['autoscale'] }, { k:'mt_merch2', next:true, chips:['idem', 'mq'] }],
+  chat:[{ k:'mt_chat1', next:true, chips:['websocket'] }, { k:'mt_chat2', target:'ps', wait:() => !!S.comps.ps || S.started, chips:['pubsub'] }],
+  batch:[{ k:'mt_batch1', next:true, chips:['bgjob'] }, { k:'mt_batch2', dom:'#clientCard', next:true, chips:['priority', 'mq'] }],
+  global:[{ k:'mt_global1', next:true, chips:['region', 'latency'] }, { k:'mt_global2', target:'rg', wait:() => !!S.comps.rg || S.started, chips:['geodns', 'cdn'] }],
 };
 prog.tut = prog.tut && typeof prog.tut === 'object' ? prog.tut : {};
 function tutStart(list, lv){ tut.on = true; tut.list = list; tut.lv = lv; tut.i = 0; tut.shownAt = -1; tut.hold = false; }
@@ -2993,6 +3539,7 @@ function tutTick(){
     acts.push(['tutSkip', t('skipTut'), false]);
     (st.chips || []).forEach(id => announced.add(id));
     if (st.target && lay.port && sel) { sel = null; renderInsp(true); } // phone: close the sheet so the slot to tap is visible
+    if (st.target && lay.port && lay.pos[st.target]) requestAnimationFrame(() => { const r = cv.getBoundingClientRect(), y = r.top + offY + lay.pos[st.target][1] * scale, gb = $('#byte').getBoundingClientRect(), room = (gb.top > 0 ? gb.top : innerHeight) - 70; if (y > room || y < 80) scrollBy({ top: y - Math.min(room, innerHeight * 0.35), behavior: 'smooth' }); });
     say(t(st.k), { hold:true, chips:st.chips, acts, head:t('guideHead') + ' · ' + (tut.i + 1) + '/' + tut.list.length });
     if (st.auto) byteHide = performance.now() + 7000; // commentary only: get out of the way
     spot(st.dom || null);
@@ -3007,7 +3554,7 @@ function tutAdvance(){
 function tutEnd(){ if (tut.on && tut.lv && tut.lv !== 'intro') { prog.tut[tut.lv] = 1; saveProg(); } tut.on = false; tut.hold = false; spot(null); hideByte(); }
 
 // ---- badges ----
-const ACH = ['first', 'nocrash', 'jit', 'frugal', 'wall', 'clean', 'scaler', 'sharded', 'fresh', 'zones', 'all', 'perfect', 'scholar'];
+const ACH = ['first', 'nocrash', 'jit', 'frugal', 'wall', 'clean', 'scaler', 'sharded', 'fresh', 'zones', 'chatty', 'night', 'global', 'all', 'perfect', 'scholar', 'hardy', 'streak', 'veteran'];
 prog.ach = prog.ach && typeof prog.ach === 'object' ? prog.ach : {};
 let newAch = [];
 function award(id){
@@ -3018,6 +3565,7 @@ function award(id){
 }
 function checkAch(g){
   const L = S.level;
+  if (L.gen || L.ch) { if (S.jit && g.stars >= 2) award('jit'); if (!isSb() && g.stars >= 1 && g.crashes === 0) award('nocrash'); return; }
   if (L.tutorial && g.stars >= 1) award('first');
   if (!L.tutorial && !isSb() && g.stars >= 1 && g.crashes === 0) award('nocrash');
   if (S.jit && g.stars >= 2) award('jit');
@@ -3028,6 +3576,9 @@ function checkAch(g){
   if (L.id === 'shard' && g.stars === 3) award('sharded');
   if (L.id === 'stale' && g.stars === 3) award('fresh');
   if (L.id === 'zone' && g.stars === 3) award('zones');
+  if (L.id === 'chat' && g.stars === 3) award('chatty');
+  if (L.id === 'batch' && g.stars === 3) award('night');
+  if (L.id === 'global' && g.stars === 3) award('global');
   const INC = BT.LEVELS.filter(l => !l.tutorial && l.id !== 'sandbox').map(l => l.id);
   if (INC.every(id => (prog.stars[id] || 0) >= 1)) award('all');
   if (INC.every(id => (prog.stars[id] || 0) >= 3)) award('perfect');
@@ -3039,7 +3590,7 @@ function pushToast(msg, tone){
   while (box.children.length > 3) box.firstElementChild.remove();
 }
 const starsAnim = n => (n = clampStars(n), '<span aria-hidden="true">' + [0, 1, 2].map(i => i < n ? `<span class="st" style="animation-delay:${(0.25 + i * 0.35).toFixed(2)}s">★</span>` : '<span class="off">★</span>').join('') + '</span>');
-const lvlNum = id => id === 'sandbox' ? '∞' : String(levelIdx(id)).padStart(2, '0');
+const lvlNum = id => id === 'sandbox' ? '∞' : id === 'daily' ? 'D' : id === 'oncall' ? 'OC' : String(levelIdx(id)).padStart(2, '0');
 
 
 // ---------------- sound (synthesized, no files) ----------------
@@ -3081,7 +3632,7 @@ syncMute();
 // ---------------- pager ----------------
 const TONE = { crash:'bad', bankrupt:'bad', overload:'warn', retry:'warn', low:'warn', cacheRestart:'warn', n_evade:'warn', recover:'ok',
   deploy:'bad', n_slow:'warn', brkOpen:'warn', deployCanary:'warn', autoRollback:'ok', rbDone:'ok', brkClose:'ok', n_slowEnd:'ok', scaleOut:'ok' };
-const SND = { crash:'crash', recover:'recover', n_menu:'spike', n_photo:'spike', n_lull:'warn', n_open:'spike', n_sale:'spike', n_wave:'spike', n_attack:'spike', n_spike:'spike', cacheRestart:'warn', retry:'warn', low:'warn', n_evade:'warn', bankrupt:'lose',
+const SND = { n_live:'spike', n_launch:'spike', jobStart:'spike', jobLate:'crash', n_rush:'spike', crash:'crash', recover:'recover', n_menu:'spike', n_photo:'spike', n_lull:'warn', n_open:'spike', n_sale:'spike', n_wave:'spike', n_attack:'spike', n_spike:'spike', cacheRestart:'warn', retry:'warn', low:'warn', n_evade:'warn', bankrupt:'lose',
   n_exam:'spike', n_drop:'spike', n_bots:'spike', n_slow:'warn', deploy:'crash', deployCanary:'warn', autoRollback:'recover', rbDone:'recover', brkOpen:'warn', brkClose:'recover', scaleOut:'build', n_slowEnd:'recover' };
 function drainPager(){
   const box = $('#pager');
@@ -3263,7 +3814,7 @@ applyStatic(); renderTitle();
 if (Q.get('level') && BT.LEVEL(Q.get('level'))) startLevel(Q.get('level'), !Q.has('nobrief'));
 requestAnimationFrame(frame);
 if (TEST) setTimeout(runTestsUI, 50);
-window.__bt = { get S(){ return S; }, act, startLevel, onPlay, setSpeed, setLang, get sel(){ return sel; }, set sel(v){ sel = v; renderInsp(true); }, showPostmortem };
+window.__bt = { get S(){ return S; }, act, startLevel, startDaily, startOncall, startChallenge, showPerks, onPlay, setSpeed, setLang, get sel(){ return sel; }, set sel(v){ sel = v; renderInsp(true); }, showPostmortem };
 })();
 
 </script>

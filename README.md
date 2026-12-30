@@ -4,13 +4,15 @@ A browser game about keeping servers alive. You are the only backend engineer. T
 
 One HTML file, no libraries, no install. English and Korean (switch any time).
 
+**▶ Play in your browser: <https://kraewon7422.github.io/backend-tycoon/>** (phone or desktop)
+
 ![Live incident](screenshots/desktop-live.png)
 
 ## Run it
 
 - **Quickest:** on GitHub press **Code → Download ZIP**, unzip, and double-click `index.html` (opens in your browser, works offline).
 - **Served (recommended):** in this folder run `python -m http.server 8000`, then open <http://localhost:8000/>.
-- **Tests:** open <http://localhost:8000/?test=1>. The tab title becomes `Tests 74/74` and a results panel appears at the bottom.
+- **Tests:** open <http://localhost:8000/?test=1>. The tab title becomes `Tests 120/120` and a results panel appears at the bottom.
 - Useful URL options: `?lang=ko` (Korean), `?all=1` (unlock every incident), `?level=reg` (jump straight to a level).
 
 Controls: click a box to inspect it, click an empty dashed slot to build. `Space` start/pause, `1` `2` `3` speed, `Esc` deselect/menu, arrow keys move the selection when the diagram has focus.
@@ -32,6 +34,9 @@ Controls: click a box to inspect it, click an empty dashed slot to build. `Space
 | 10 | Add/Drop Deadline | Sharding: Shard 2 owns half the keys; the shard key decides the split (by course = hot key, by student = even) |
 | 11 | Grade Corrections | Old answers count as wrong: replica lag, cache TTL, fresh-read routing, cache stampede + request coalescing |
 | 12 | Zone Outage | Availability zones, single point of failure, standby DB + failover; error budget in the postmortem |
+| 13 | Concert Live Chat | WebSocket connection limits per server; Pub/Sub broker fan-out (more servers without it splits the chat) |
+| 14 | 3 AM Settlement | Background jobs: normal vs low priority on the web servers, or workers pulling from a message queue before a deadline |
+| 15 | Global Launch | Distance: round trips across the ocean, CDN, a second region with a read copy, GeoDNS |
 | ∞ | Sandbox | Unlimited money, your own traffic, chaos buttons, breaker/autoscale/lite mode |
 
 Stars: ★ serve enough users, ★★ serve almost all of them, ★★★ also finish with money to spare. Every lost user costs money (refunds, angry users), and you go bankrupt after 8 s in the red. After every incident a **postmortem** explains what broke, why, which star you missed, and what would help. **Try again** keeps your build; **Start fresh** clears it.
@@ -152,6 +157,17 @@ A core test now checks this 0 → 1 → 2 → 3 staircase.
 - Each new incident climbs 0★→1★→2★→3★ with better fixes (locked by tests). Incidents 00–09 give bit-identical results to v7.
 - Tests: Node 68/68, browser 74/74, layout audit 0 issues at 6 widths × EN/KO.
 
+## v9: free release + expansion
+
+- **Daily Incident:** one generated incident per day, the same for everyone (seeded by the date). Threats are mixed from waves, write rushes, bots, static files, cold cache, slow queries, bad deploys and zone outages. Your best result and streak are saved, and a share line (`Backend Tycoon Daily #12 · ★★☆ · …`) can be copied.
+- **On-call:** endless shifts that get harder. Your boxes, policies and money carry over; between shifts you pick 1 of 3 perks (cash, cheaper upkeep, premium users, a free server, a free policy, a warmer cache). Best shift is saved.
+- **Challenges:** rule changes on old incidents (half budget, 30% more traffic, no cache). Each is offered only where the usual build fails and another build is proven to clear it at ★★.
+- **Incidents 13–15** (table above), 6 new term cards (WebSocket, Pub/Sub, background jobs, priority, region, GeoDNS), a two-step guide for each, and 3 new badges. Each climbs 0★→1★→2★→3★ with better fixes (locked by tests).
+- Modes unlock after ★ on 05 (or with `?all=1`). Useful URL options: `?day=N` (a given daily), `?seed=N` (a given on-call run).
+- Incidents 00–12 give bit-identical results to v8.
+- Reviewed by a backend-engineer pass (9 logic bugs fixed, e.g. carried on-call hardware was refundable, a job kept running with the database down; facts corrected: real Seoul–US round trip, anycast is not DNS) and a playtest (incident 14 no longer rewards one extra server; late settlement is reported consistently; ★★★ reachable on outage dailies; on-call upkeep grows with each shift).
+- Tests: Node 114/114, browser 120/120, layout audit 0 issues at 6 widths × EN/KO.
+
 ## Files
 
 - `index.html`: the whole game (`<script id="core">` = simulation with no DOM, `<script id="ui">` = interface)
@@ -168,11 +184,15 @@ HTML 파일 하나, 라이브러리 없음, 설치 없음. 영어와 한국어�
 ## 실행
 
 - GitHub에서 **Code → Download ZIP**으로 받아 압축을 풀고 `index.html`을 더블클릭하거나, 이 폴더에서 `python -m http.server 8000` 실행 후 <http://localhost:8000/> 접속
-- 테스트: <http://localhost:8000/?test=1> (탭 제목이 `Tests 74/74`가 되면 통과)
+- 테스트: <http://localhost:8000/?test=1> (탭 제목이 `Tests 120/120`이 되면 통과)
 - `?lang=ko` 한국어로 시작, `?all=1` 모든 사건 열기
 
 ## 사건
 
-00 첫 출근(튜토리얼) · 01 급식 메뉴 공개 · 02 수강신청 09:00:00 · 03 콘서트 티켓팅 · 04 갑자기 떡상 · 05 자정의 디도스 · 06 성적 발표날(CDN) · 07 느린 쿼리(커넥션 풀, 서킷 브레이커, 기능 축소) · 08 금요일 오후 5시 배포(카나리, 롤백) · 09 축제 굿즈 판매(오토스케일링, 멱등성 키) · 10 수강 정정 마감(샤딩, 샤드 키) · 11 성적 정정(복제 지연, TTL, 스탬피드, 요청 합치기) · 12 데이터센터 정전(가용 영역, 대기 DB, 페일오버, 오류 예산) · ∞ 샌드박스
+**▶ 브라우저에서 바로 플레이: <https://kraewon7422.github.io/backend-tycoon/?lang=ko>**
+
+00 첫 출근(튜토리얼) · 01 급식 메뉴 공개 · 02 수강신청 09:00:00 · 03 콘서트 티켓팅 · 04 갑자기 떡상 · 05 자정의 디도스 · 06 성적 발표날(CDN) · 07 느린 쿼리(커넥션 풀, 서킷 브레이커, 기능 축소) · 08 금요일 오후 5시 배포(카나리, 롤백) · 09 축제 굿즈 판매(오토스케일링, 멱등성 키) · 10 수강 정정 마감(샤딩, 샤드 키) · 11 성적 정정(복제 지연, TTL, 스탬피드, 요청 합치기) · 12 데이터센터 정전(가용 영역, 대기 DB, 페일오버, 오류 예산) · 13 콘서트 실시간 채팅(웹소켓, Pub/Sub) · 14 새벽 3시 정산(백그라운드 작업, 워커, 우선순위) · 15 글로벌 출시(리전, GeoDNS, CDN) · ∞ 샌드박스
+
+**모드:** 매일 바뀌는 **일일 사건**(모두 같은 사건, 결과 공유 문구, 연속 기록), 끝없이 이어지는 **당직 근무**(교대 사이 보너스 3개 중 1개 선택), 예전 사건에 규칙을 바꾼 **도전 과제**(예산 절반, 트래픽 30% 증가, 캐시 금지)
 
 놓친 사용자마다 돈이 깎이고, 8초 넘게 적자면 파산합니다. 사건이 끝나면 **사후 분석** 보고서가 무엇이 왜 무너졌는지, 무엇을 하면 좋을지 알려 줍니다. 지연 시간은 M/M/1 대기열 공식 `W = S/(1−ρ)`을 따르고, 재시도 폭풍과 백오프, 캐시 예열, 행 잠금 경합, 봇의 캐시 우회까지 실제 백엔드 개념으로 움직입니다.
