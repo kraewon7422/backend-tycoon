@@ -12,7 +12,7 @@ One HTML file, no libraries, no install. English and Korean (switch any time).
 
 - **Quickest:** on GitHub press **Code → Download ZIP**, unzip, and double-click `index.html` (opens in your browser, works offline).
 - **Served (recommended):** in this folder run `python -m http.server 8000`, then open <http://localhost:8000/>.
-- **Tests:** open <http://localhost:8000/?test=1>. The tab title becomes `Tests 120/120` and a results panel appears at the bottom.
+- **Tests:** open <http://localhost:8000/?test=1>. The tab title becomes `Tests 161/161` and a results panel appears at the bottom.
 - Useful URL options: `?lang=ko` (Korean), `?all=1` (unlock every incident), `?level=reg` (jump straight to a level).
 
 Controls: click a box to inspect it, click an empty dashed slot to build. `Space` start/pause, `1` `2` `3` speed, `Esc` deselect/menu, arrow keys move the selection when the diagram has focus.
@@ -37,6 +37,14 @@ Controls: click a box to inspect it, click an empty dashed slot to build. `Space
 | 13 | Concert Live Chat | WebSocket connection limits per server; Pub/Sub broker fan-out (more servers without it splits the chat) |
 | 14 | 3 AM Settlement | Background jobs: normal vs low priority on the web servers, or workers pulling from a message queue before a deadline |
 | 15 | Global Launch | Distance: round trips across the ocean, CDN, a second region with a read copy, GeoDNS |
+| 16 | Slow Search | DB index (full table scan), N+1 queries, query statistics |
+| 17 | Order Queue | Consumer lag, poison messages and a dead-letter queue, backpressure |
+| 18 | Slow Payment Provider | External dependency, timeout budget, bulkhead, circuit breaker (slow is not the same as down) |
+| 19 | Microservices | Call chains, distributed tracing, per-call fallbacks, API gateway |
+| 20 | Night Migration | Expand/contract schema change, feature flags, blue-green switch-back, fix forward |
+| 21 | Cloud Bill | Reserved vs spot vs on-demand servers, autoscale cap, a scraper blocked by the rate limiter |
+| 22 | Flying Blind | Metrics, alerts and logs (the board is hidden until you buy them), a memory leak crash loop |
+| 23 | Login Attack | Credential stuffing, password hashing cost, sessions vs JWT, revoking stolen tokens |
 | ∞ | Sandbox | Unlimited money, your own traffic, chaos buttons, breaker/autoscale/lite mode |
 
 Stars: ★ serve enough users, ★★ serve almost all of them, ★★★ also finish with money to spare. Every lost user costs money (refunds, angry users), and you go bankrupt after 8 s in the red. After every incident a **postmortem** explains what broke, why, which star you missed, and what would help. **Try again** keeps your build; **Start fresh** clears it.
@@ -168,6 +176,40 @@ A core test now checks this 0 → 1 → 2 → 3 staircase.
 - Reviewed by a backend-engineer pass (9 logic bugs fixed, e.g. carried on-call hardware was refundable, a job kept running with the database down; facts corrected: real Seoul–US round trip, anycast is not DNS) and a playtest (incident 14 no longer rewards one extra server; late settlement is reported consistently; ★★★ reachable on outage dailies; on-call upkeep grows with each shift).
 - Tests: Node 114/114, browser 120/120, layout audit 0 issues at 6 widths × EN/KO.
 
+## v10: incidents 16–23, seasons, replay, share links
+
+- **8 new incidents** (16–23, table above) with 26 new term cards, a short guide for each, and new badges. Each climbs 0★→1★→2★→3★ with better fixes, locked by tests. Some star rules are extra (orders late, data leaked, money spent, leak not fixed) and the Mission panel lists them.
+- **Seasons:** the incident list is grouped into seasons, with a one-line bridge in each briefing ("the site is big enough to attract attackers").
+- **On-call perks:** late shifts offer stronger perks (server capacity, database tuning).
+- **Replay:** after an incident, **Watch replay** runs the same incident again at 4× with your moves at the same moments (the simulation is deterministic).
+- **Share a sandbox:** **Copy share link** in the sandbox puts your boxes, policies and traffic settings in the URL (`?sb=…`). The link is checked on load: unknown parts are dropped and numbers clamped.
+- **Daily leaderboard (switched off):** the code is in, but it needs a database. See *Turning on the leaderboard* below.
+- Reviewed by a backend-engineer pass (e.g. new servers no longer inherit an old memory leak, a restart frees memory, spot reclaims fail queued requests, password hashing costs server CPU only, the login defence is bot detection + breached-password checks rather than a per-account limit, the migration is a column type change so a rollback really is impossible) and a playtest (19 now slows down gradually so you can react with tracing; 18's guide says honestly that a timeout or breaker fails every checkout; 21 teaches blocking the scraper; 22's ★★ needs the leak fixed; the timeline shows the new events).
+- Incidents 00–15 give the same results as v9.
+- Tests: Node 155/155, browser 161/161, layout audit 0 issues at 6 widths × EN/KO.
+
+### Turning on the leaderboard
+
+1. Create a Supabase project and run:
+   ```sql
+   create table daily_scores (
+     id bigint generated always as identity primary key,
+     day int not null check (day between 1 and 100000),
+     name text not null check (char_length(name) between 1 and 16),
+     stars int not null check (stars between 0 and 3),
+     served real not null check (served between 0 and 1),
+     money int not null check (money between -100000 and 100000),
+     created_at timestamptz default now(),
+     unique (day, name)
+   );
+   alter table daily_scores enable row level security;
+   create policy "read" on daily_scores for select using (true);
+   create policy "insert" on daily_scores for insert with check (true);
+   ```
+2. In `index.html` set `const LB = { url:'https://<project>.supabase.co', key:'<publishable key>' };`.
+
+Scores come from the player's browser, so anyone can post a fake one. The checks above only keep values in range. For a public board, add rate limits (for example an Edge Function in front of the table) and be ready to delete rows.
+
 ## Files
 
 - `index.html`: the whole game (`<script id="core">` = simulation with no DOM, `<script id="ui">` = interface)
@@ -184,14 +226,16 @@ HTML 파일 하나, 라이브러리 없음, 설치 없음. 영어와 한국어�
 ## 실행
 
 - GitHub에서 **Code → Download ZIP**으로 받아 압축을 풀고 `index.html`을 더블클릭하거나, 이 폴더에서 `python -m http.server 8000` 실행 후 <http://localhost:8000/> 접속
-- 테스트: <http://localhost:8000/?test=1> (탭 제목이 `Tests 120/120`이 되면 통과)
+- 테스트: <http://localhost:8000/?test=1> (탭 제목이 `Tests 161/161`이 되면 통과)
 - `?lang=ko` 한국어로 시작, `?all=1` 모든 사건 열기
 
 ## 사건
 
 **▶ 브라우저에서 바로 플레이: <https://kraewon7422.github.io/backend-tycoon/?lang=ko>**
 
-00 첫 출근(튜토리얼) · 01 급식 메뉴 공개 · 02 수강신청 09:00:00 · 03 콘서트 티켓팅 · 04 갑자기 떡상 · 05 자정의 디도스 · 06 성적 발표날(CDN) · 07 느린 쿼리(커넥션 풀, 서킷 브레이커, 기능 축소) · 08 금요일 오후 5시 배포(카나리, 롤백) · 09 축제 굿즈 판매(오토스케일링, 멱등성 키) · 10 수강 정정 마감(샤딩, 샤드 키) · 11 성적 정정(복제 지연, TTL, 스탬피드, 요청 합치기) · 12 데이터센터 정전(가용 영역, 대기 DB, 페일오버, 오류 예산) · 13 콘서트 실시간 채팅(웹소켓, Pub/Sub) · 14 새벽 3시 정산(백그라운드 작업, 워커, 우선순위) · 15 글로벌 출시(리전, GeoDNS, CDN) · ∞ 샌드박스
+00 첫 출근(튜토리얼) · 01 급식 메뉴 공개 · 02 수강신청 09:00:00 · 03 콘서트 티켓팅 · 04 갑자기 떡상 · 05 자정의 디도스 · 06 성적 발표날(CDN) · 07 느린 쿼리(커넥션 풀, 서킷 브레이커, 기능 축소) · 08 금요일 오후 5시 배포(카나리, 롤백) · 09 축제 굿즈 판매(오토스케일링, 멱등성 키) · 10 수강 정정 마감(샤딩, 샤드 키) · 11 성적 정정(복제 지연, TTL, 스탬피드, 요청 합치기) · 12 데이터센터 정전(가용 영역, 대기 DB, 페일오버, 오류 예산) · 13 콘서트 실시간 채팅(웹소켓, Pub/Sub) · 14 새벽 3시 정산(백그라운드 작업, 워커, 우선순위) · 15 글로벌 출시(리전, GeoDNS, CDN) · 16 느린 검색(인덱스, N+1) · 17 주문 대기열(컨슈머 랙, DLQ, 백프레셔) · 18 느린 결제사(타임아웃, 벌크헤드, 브레이커) · 19 마이크로서비스(분산 추적, 대체 경로, API 게이트웨이) · 20 새벽 마이그레이션(확장/축소, 기능 플래그, 블루-그린) · 21 클라우드 요금(예약·스팟 서버, 오토스케일 한도) · 22 눈 감고 운영(지표, 알림, 로그, 메모리 누수) · 23 로그인 공격(크리덴셜 스터핑, 세션과 JWT, 토큰 폐기) · ∞ 샌드박스
+
+**v10 추가:** 시즌 구성, 사건이 끝난 뒤 **다시 보기**(4배속, 같은 순간에 같은 행동), 샌드박스 **공유 링크**(`?sb=…`), 일일 사건 **순위표** 코드(데이터베이스를 연결해야 켜집니다. 위 영어 설명 *Turning on the leaderboard* 참고)
 
 **모드:** 매일 바뀌는 **일일 사건**(모두 같은 사건, 결과 공유 문구, 연속 기록), 끝없이 이어지는 **당직 근무**(교대 사이 보너스 3개 중 1개 선택), 예전 사건에 규칙을 바꾼 **도전 과제**(예산 절반, 트래픽 30% 증가, 캐시 금지)
 

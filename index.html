@@ -230,6 +230,11 @@ details.hint[open] summary::after{content:"−"}
 .sheet h2{font-size:clamp(24px,3.2vw,32px);line-height:1.15;margin-bottom:10px}
 .sheet h3{font:700 12px var(--mono);letter-spacing:.08em;text-transform:uppercase;margin:18px 0 8px}
 .tk-story{font-size:16px}
+.tk-bridge{margin:0 0 -4px;font:italic 15px/1.5 var(--sans);color:var(--ink-2);border-left:3px solid var(--line-2);padding-left:10px}
+.lvl-list .season{display:grid;gap:2px;padding:16px 4px 8px;border-bottom:1.5px solid var(--ink)}
+.lvl-list .season:first-child{padding-top:6px}
+.ss-t{font:700 13px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ink)}
+.ss-d{font-size:14px;color:var(--ink-2)}
 .tk-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;margin:18px 0 0;border:1.5px solid var(--ink)}
 .tk-grid div{padding:8px 10px;border-right:1px solid var(--line-2);min-width:0}
 .tk-grid div:last-child{border-right:0}
@@ -525,9 +530,23 @@ const isPrim = c => c.type === 'db' || c.type === 'shard'; // a primary: takes w
 const POOL = [12, 30, 70];
 // policies bought once (or switched) in the Policies card. canary must be chosen before the deploy starts
 const POLICY = { backoff:{ price:BACKOFF_PRICE }, breaker:{ price:80 }, idem:{ price:40 }, autoscale:{ price:100 }, canary:{ price:0 }, degrade:{ price:0, toggle:true },
-  shardkey:{ price:0, toggle:true }, ttl:{ price:0, toggle:true }, ryw:{ price:60 }, coalesce:{ price:80 }, jobprio:{ price:0, toggle:true }, geodns:{ price:50 } };
+  shardkey:{ price:0, toggle:true }, ttl:{ price:0, toggle:true }, ryw:{ price:60 }, coalesce:{ price:80 }, jobprio:{ price:0, toggle:true }, geodns:{ price:50 }, index:{ price:120 }, nfix:{ price:60 }, slowlog:{ price:0 }, dlq:{ price:40 }, bp:{ price:30 }, paytmo:{ price:0 }, bulkhead:{ price:60 },
+  gateway:{ price:80 }, tracing:{ price:40 }, fb_inv:{ price:60 }, fb_rev:{ price:60 }, fb_rec:{ price:60 }, expand:{ price:80 }, bluegreen:{ price:150 }, flag:{ price:30 },
+  reserved:{ price:200 }, spot:{ price:0, toggle:true }, asmax:{ price:0, toggle:true }, metrics:{ price:40 }, alerts:{ price:20 }, logs:{ price:40 }, leakfix:{ price:80 },
+  loginrl:{ price:60 }, jwt:{ price:0, toggle:true }, revoke:{ price:0 } };
 // v9: open WebSocket connections one web server can hold (each one keeps memory and a socket)
 const CONN = [3000, 8000, 20000];
+// v10: slow search (no index, N+1), order queue (poison messages, lag), slow payment provider
+const IDX_BUILD = 20, IDX_LOAD = 0.8, SCAN_F = 0.35; // building an index online takes 20 s and costs 20% of the DB meanwhile
+const NFIX_T = 15;                                  // shipping the N+1 fix takes a 15 s rolling deploy
+const POISON_BLOCK = 0.012;                         // every poison message retried forever blocks 1.2% of the consumers
+const PAY_OK = 0.06, PAY_TMO = 0.3, BULK = 0.4, SRV_T = 0.06; // payment call times (s), our timeout budget, bulkhead share, server time per request
+// v10 part 2: microservices, migration, cloud bill, observability, security
+const CHAIN = ['inv', 'rev', 'rec'], FB_T = 0.05;          // downstream services every page calls; a fallback gives up after 50 ms
+const MIG_BACKFILL = 0.75;                                  // an expand/contract migration copies data in the background: DB at 75% meanwhile
+const RESERVED_K = 0.55, SPOT_K = 0.5;                      // reserved servers cost 55% of on-demand; spot servers half
+const LEAK_T = 16, LEAKFIX_T = 15;                          // the leaking server runs out of memory after ~16 s; a fix takes 15 s to roll out
+const HASH = 6, LOGINRL = 0.08, SESS_DB = 0.8, RELOGIN_T = 15; // a password check costs 6 normal requests; bot defence lets 8% through
 const JOB_WEB = 3;     // CPU units one job piece costs on a web server (a worker is sized in pieces/s)
 const JOB_DB = 0.5;     // DB units each piece of the batch job costs when it writes its result
 const FAR_TRIPS = 0.6;  // overseas page loads that give up when every round trip crosses the ocean
@@ -631,6 +650,49 @@ const LEVELS = [
     traffic:[[0,200],[29,240],[31,700],[120,720]], policies:['backoff','geodns'], newPolicies:['geodns'],
     slots:['cdn','lb',...SERVERS,'cache','db','rg'], newSlots:['region'], spike:{ t:30, k:'cd_global' },
     pre:{ lb:0, s0:1, s1:1, s2:1, s3:1, cache:0, db:1 }, goal:[0.75,0.95], moneyGoal:3300, events:[{t:30,k:'n_launch'}] },
+  // 16: evening sale on a big catalogue. Search has no index (full table scans) and the results page has an N+1 query bug
+  { id:'search', clock:[20,59,30], dur:110, money:1400, rev:0.04, write:0.05, lock:0, botDb:0.5, seed:177, scan:true, nplus:2, hitMul:0.35,
+    traffic:[[0,70],[30,80],[30.1,520],[110,540]], policies:['backoff','slowlog','index','nfix'], newPolicies:['slowlog','index','nfix'],
+    slots:['lb',...SERVERS,'cache','db','r0','r1'], spike:{ t:30.1, k:'cd_search' },
+    pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.82,0.93], moneyGoal:2200, events:[{t:30.1,k:'n_sale2'}] },
+  // 17: lunchtime orders flow through a queue. From 12:00:10 a few malformed orders appear; customers expect their order within 20 s
+  { id:'orders', clock:[11,59,30], dur:120, money:1400, rev:0.05, write:0.6, lock:0, botDb:0.5, seed:188, poison:{ t0:40, p:0.02 }, sla:20,
+    traffic:[[0,120],[30,150],[30.1,650],[120,620]], policies:['backoff','dlq','bp'], newPolicies:['dlq','bp'],
+    slots:['lb',...SERVERS,'cache','mq','db'], spike:{ t:30.1, k:'cd_orders' },
+    pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, mq:0, db:0 }, goal:[0.8,0.95], moneyGoal:3200, events:[{t:30.1,k:'n_lunch2'},{t:40,k:'n_poison'}] },
+  // 18: 19:00 the outside payment provider slows to 1 s per call for about 50 s. About one request in seven is a checkout
+  { id:'payment', clock:[18,59,30], dur:110, money:1300, rev:0.05, write:0.2, lock:0, botDb:0.5, seed:199, gradeBy:'req',
+    pay:{ f:0.15, t0:35, lat:[[0,0.06],[35,0.06],[36,1],[85,1],[86,0.06],[110,0.06]] },
+    traffic:[[0,330],[110,360]], policies:['backoff','paytmo','bulkhead','breaker'], newPolicies:['paytmo','bulkhead'],
+    slots:['lb',...SERVERS,'cache','db'], pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.5,0.94], moneyGoal:2400,
+    events:[{t:36,k:'n_payslow'},{t:86,k:'n_payok'}] },
+  // 19: the app was split into services. At 14:00 one of them (reviews) slows to 1.2 s, and every page waits for it
+  { id:'micro', clock:[13,59,30], dur:110, money:1200, rev:0.05, write:0.15, lock:0, botDb:0.5, seed:211, gradeBy:'req', chatty:1.3,
+    chain:{ inv:[[0,0.03]], rev:[[0,0.03],[34,0.03],[50,0.1],[60,0.3],[75,1.2],[110,1.2]], rec:[[0,0.04]] },
+    traffic:[[0,300],[110,320]], policies:['tracing','fb_inv','fb_rev','fb_rec','gateway'], newPolicies:['tracing','fb_inv','fb_rev','fb_rec','gateway'],
+    slots:['lb',...SERVERS,'cache','db'], pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.4,0.94], moneyGoal:2140, events:[{t:35,k:'n_svcslow'}] },
+  // 20: 02:00 maintenance. A schema change runs at 02:00:30, the new release goes live at 02:01:00 with a bug in the new feature
+  { id:'migrate', clock:[2,0,0], dur:110, money:1200, rev:0.05, write:0.3, lock:0, botDb:0.5, seed:223, gradeBy:'req',
+    mig:{ t0:30, lock:25, share:0.6, backfill:40, rel:60, fix:100, err:0.5 },
+    traffic:[[0,220],[110,240]], policies:['backoff','expand','bluegreen','flag'], newPolicies:['expand','bluegreen','flag'],
+    slots:['lb',...SERVERS,'cache','db'], pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.8,0.97], moneyGoal:1700,
+    events:[{t:30,k:'migStart'},{t:60,k:'release'},{t:100,k:'fixForward'}] },
+  // 21: a normal busy day with autoscaling already on. The question is what it costs
+  { id:'bill', clock:[9,0,0], dur:150, money:1500, rev:0.012, write:0.05, lock:0, botDb:0.5, seed:233, prePol:['autoscale'],
+    traffic:[[0,600],[30,620],[40,1800],[100,1850],[110,700],[150,650]], bots:[[0,0],[115,0],[116,3000],[150,3000]],
+    policies:['backoff','reserved','spot','asmax'], newPolicies:['reserved','spot','asmax'],
+    slots:['lim','lb',...SERVERS,'cache','db'], pre:{ lb:1, s0:2, s1:2, s2:2, cache:1, db:2 }, goal:[0.85,0.99], moneyMid:1000, moneyGoal:1500,
+    events:[{t:40,k:'n_busy'},{t:85,k:'spotWarn'},{t:95,k:'spotReclaim'},{t:116,k:'n_scraper'}] },
+  // 22: you start blind: no dashboards and no alerts. A new release leaks memory on every server
+  { id:'observe', clock:[16,0,0], dur:120, money:1200, rev:0.05, write:0.2, lock:0, botDb:0.5, seed:241, blind:true, leak:{ t0:10 },
+    traffic:[[0,470],[120,490]], policies:['backoff','metrics','alerts','logs','leakfix'], newPolicies:['metrics','alerts','logs','leakfix'],
+    slots:['lb',...SERVERS,'cache','db'], pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.9,0.95], moneyGoal:3100 },
+  // 23: a credential-stuffing attack on the login page, then a leak of session tokens
+  { id:'security', clock:[22,0,0], dur:120, money:1300, rev:0.05, write:0.2, lock:0, botDb:0.5, seed:251, evadeAt:0, evade:0.5, tokLeak:60,
+    stuff:{ rate:[[0,0],[25,0],[26,180],[120,200]] },
+    traffic:[[0,350],[120,360]], policies:['backoff','loginrl','jwt','revoke'], newPolicies:['loginrl','jwt','revoke'],
+    slots:['lim','lb',...SERVERS,'cache','db'], pre:{ lb:0, s0:1, s1:1, s2:1, cache:0, db:1 }, goal:[0.8,0.95], moneyGoal:2500,
+    events:[{t:26,k:'n_stuff'},{t:60,k:'tokenLeak'}] },
   { id:'sandbox', clock:[12,0,0], dur:Infinity, money:Infinity, rev:0, write:0.2, lock:0, botDb:0.5, seed:99,
     slots:ALL_BUT('cdn'), policies:['backoff','breaker','autoscale','degrade','ttl','coalesce'],
     pre:{ lb:0, s0:0, s1:0, cache:0, db:0 }, goal:[0.95,0.99], moneyGoal:0, events:[] },
@@ -667,13 +729,16 @@ function newComp(type, slot, lvl, booting){
 
 function newGame(id){
   const L = typeof id === 'object' ? id : LEVEL(id); id = L.id;
+  // (L.prePol: policies that are already on when the incident opens)
   const S = { level:L, t:0, tick:0, started:false, over:null, money:L.money, comps:{}, backoff:false,
     breaker:false, idem:false, autoscale:false, canary:false, degrade:false, brk:'closed', brkT:0, dbWp:0, dbFp:0,
     shardkey:false, ttl:false, ryw:false, coalesce:false, zoneDown:false, foT:0, stampT:-99, staleT:-99,
-    asHot:0, asCold:0, asCd:0, jobprio:false, geodns:false, jobDone:0, jobDoneT:null, jobLateT:null, wsU:0, wsCap:0, wsDl:1, farF:0, deployed:false, deployAll:false, rbT:null, rolledBack:false, dupes:0,
+    asHot:0, asCold:0, asCd:0, jobprio:false, geodns:false, index:false, idxT:null, nfix:false, nfixT:null, slowlog:false, dlq:false, dlqN:0, stuck:0, bp:false, lag:0, lagOver:0, lagMax:0, paytmo:false, bulkhead:false, pbrk:'closed', pbrkT:0, payK:1, payW:PAY_OK, svcW:{}, gateway:false, tracing:false, fb_inv:false, fb_rev:false, fb_rec:false,
+    expand:false, bluegreen:false, flag:false, flagOn:false, reserved:false, spot:false, asmax:false, metrics:false, alerts:false, logs:false, leakfix:false, leakfixT:null, leakAge:0,
+    loginrl:false, jwt:false, revoke:false, revokeT:null, leakT:null, exfil:0, reloginT:-99, jobDone:0, jobDoneT:null, jobLateT:null, wsU:0, wsCap:0, wsDl:1, farF:0, deployed:false, deployAll:false, rbT:null, rolledBack:false, dupes:0,
     retry: Array.from({ length:RING }, () => new Float64Array(MAXATT + 1)), lastMix: [1,0,0,0,0], F:0,
     tot:{ newUsers:0, success:0, lost:0, attempts:0, fails:0, botIn:0, botBlocked:0, crashes:0, revenue:0, upkeep:0, committed:0, penalty:0, dupeCost:0, cdn:0, staleC:0, staleR:0 },
-    failBy:{}, stat:{ dbDarkT:0, noLBFail:0, coldFail:0, srvB:0, srvAll:0, dbB:0, dbAll:0, botFailSrv:0, hadLimiter:false, maxRetryShare:0, poolFail:0, poolT:0, stampFail:0, zoneSrv:0, zoneDb:0, failovers:0, herdT:0, zoneShortT:0, connT:0, jobSrvT:0, far:0, noGeoT:0 },
+    failBy:{}, stat:{ dbDarkT:0, noLBFail:0, coldFail:0, srvB:0, srvAll:0, dbB:0, dbAll:0, botFailSrv:0, hadLimiter:false, maxRetryShare:0, poolFail:0, poolT:0, stampFail:0, zoneSrv:0, zoneDb:0, failovers:0, herdT:0, zoneShortT:0, connT:0, jobSrvT:0, far:0, noGeoT:0, overW:0, chainHoldT:0, migLockT:0, oomN:0, stuffT:0, exfilT:0, scanT:0, nplusT:0, poisonT:0, shedN:0, payHoldT:0 },
     hist:[], acc:{ inL:0, inB:0, ok:0, fail:0, retry:0, latN:0, latSum:0, p99:0, stale:0 }, lat:{ avg:0, p50:0, p99:0 },
     log:[], pager:[], flows:{}, drops:{}, upkeepNow:0, peak:0, worstP99:0, slaSec:0, lowT:-99, retryT:-99,
     sb: id === 'sandbox' ? { rps:300, write:0.2, bot:0, lock:false, spike:0 } : null };
@@ -682,7 +747,8 @@ function newGame(id){
   if (L.viral) { const g = genViral(L); S.traffic = g.traffic; S.events = g.events.map(e => ({ ...e })); }
   else { S.traffic = L.traffic || []; S.events = (L.events || []).map(e => ({ ...e })); }
   if (L.deploy && !S.events.some(e => e.k === 'deploy')) S.events.push({ t:L.deploy.t, k:'deploy' });
-  for (const [slot, lvl] of Object.entries(L.pre)) { const c = newComp(SLOT_TYPE[slot], slot, lvl, false); if (c.type === 'cache') c.h = TYPES.cache.hit[lvl]; S.comps[slot] = c; }
+  for (const [slot, lvl] of Object.entries(L.pre)) { const c = newComp(SLOT_TYPE[slot], slot, lvl, false); if (c.type === 'cache') c.h = TYPES.cache.hit[lvl] * (L.hitMul || 1); S.comps[slot] = c; }
+  for (const k of L.prePol || []) S[k] = true;
   return S;
 }
 function noiseAt(S, t){ const n = S.noise.length - 1, i = Math.floor(t) % n, f = t - Math.floor(t); return (S.noise[i] * (1 - f) + S.noise[i + 1] * f) * 0.06; }
@@ -804,7 +870,7 @@ function runGen(L, plan){
 }
 // on-call: the next shift keeps your machines, policies, money and perks
 const ONCALL_PAY = 500;
-const PERKS = ['cash', 'thrift', 'premium', 'server', 'policy', 'cache'];
+const PERKS = ['cash', 'thrift', 'premium', 'server', 'policy', 'cache', 'tune', 'dbtune'];
 function oncallShift(prev, n, seed){
   const L = genIncident(seed, { mode:'oncall', n, money: prev ? Math.max(0, prev.money) + ONCALL_PAY : 1600 });
   if (prev) {
@@ -816,13 +882,13 @@ function oncallShift(prev, n, seed){
   if (prev) {
     for (const k in S.comps) { const o = prev.comps[k]; if (o) S.comps[k].spent = 0; } // last shift's hardware is a sunk cost: removing it refunds nothing
     for (const k of ['backoff', 'breaker', 'idem', 'autoscale', 'coalesce']) S[k] = !!prev[k];
-    S.perkUp = prev.perkUp || 1; S.perkRev = prev.perkRev || 1; S.perks = (prev.perks || []).slice();
+    S.perkUp = prev.perkUp || 1; S.perkRev = prev.perkRev || 1; S.perkCap = prev.perkCap || 1; S.perkDb = prev.perkDb || 1; S.perks = (prev.perks || []).slice();
   } else S.perks = [];
   S.shift = n;
   return S;
 }
 function perkChoices(seed, S){
-  const r = mulberry(seed ^ 0x5bd1e995), pool = PERKS.filter(k => k !== 'policy' || ['backoff', 'breaker', 'coalesce', 'autoscale'].some(p => !S[p])), out = [];
+  const r = mulberry(seed ^ 0x5bd1e995), pool = PERKS.filter(k => (k !== 'policy' || ['backoff', 'breaker', 'coalesce', 'autoscale'].some(p => !S[p])) && (!['tune', 'dbtune'].includes(k) || (S.shift || 1) >= 3)), out = [];
   while (out.length < 3 && pool.length) out.push(pool.splice(Math.floor(r() * pool.length), 1)[0]);
   return out;
 }
@@ -832,6 +898,8 @@ function applyPerk(S, k, seed){
   if (k === 'cash') S.money += 700;
   else if (k === 'thrift') S.perkUp = (S.perkUp || 1) * 0.8;
   else if (k === 'premium') S.perkRev = (S.perkRev || 1) * 1.15;
+  else if (k === 'tune') S.perkCap = (S.perkCap || 1) * 1.15; // kernel and runtime tuning: every web server does 15% more
+  else if (k === 'dbtune') S.perkDb = (S.perkDb || 1) * 1.2; // query and index tuning: the database does 20% more
   else if (k === 'server') { const s = SERVERS.find(x => !S.comps[x]); if (s) { const c = newComp('server', s, 1, false); S.comps[s] = c; } else { const u = SERVERS.find(x => S.comps[x].lvl < 2); if (u) S.comps[u].lvl++; } }
   else if (k === 'policy') { const r = mulberry(seed), left = ['backoff', 'breaker', 'coalesce', 'autoscale'].filter(p => !S[p]); if (left.length) { const p = left[Math.floor(r() * left.length)]; S[p] = true; return p; } }
   else if (k === 'cache') { const c = S.comps.cache; if (!c) { S.comps.cache = newComp('cache', 'cache', 1, false); S.comps.cache.h = TYPES.cache.hit[1]; } else if (c.lvl < 2) { c.lvl++; c.h = TYPES.cache.hit[c.lvl]; } else S.money += 300; }
@@ -885,7 +953,7 @@ function upgrade(S, slot){
   return true;
 }
 // a live shard holds half of the data: it cannot just be switched off
-function canRemove(S, slot){ const c = S.comps[slot]; return !!c && slot !== 'db' && !(slot === 'db2' && S.started) && !(c.type === 'queue' && c.buf > 1); }
+function canRemove(S, slot){ const c = S.comps[slot]; return !!c && slot !== 'db' && !(slot === 'mq' && S.level.sla) && !(slot === 'db2' && S.started) && !(c.type === 'queue' && c.buf > 1); }
 function remove(S, slot){
   if (!canRemove(S, slot)) return false;
   const c = S.comps[slot];
@@ -898,14 +966,30 @@ function refund(S, slot){ return S.comps[slot] && !S.started ? S.comps[slot].spe
 function buyBackoff(S){ return buyPolicy(S, 'backoff'); }
 const policyOn = (S, k) => !!S[k];
 function canPolicy(S, k){
-  if (k === 'degrade' || k === 'ttl' || k === 'jobprio') return true;
+  if (k === 'degrade' || k === 'ttl' || k === 'jobprio' || k === 'asmax') return true;
+  if (k === 'jwt' || k === 'spot') return !S.started;           // chosen before the day starts
   if (k === 'shardkey') return !S.started;                      // re-sharding live data is a migration, not a switch
+  if (k === 'revoke') return S.leakT != null && !S.revoke;      // there is nothing to revoke until the leak is found
+  if (k === 'leakfix' && !S.logs) return false;                 // you can't fix a leak you can't see in the logs
+  if (k === 'expand' && S.level.mig && S.t >= S.level.mig.t0 - 1e-9) return false; // the migration already ran
+  if ((k === 'bluegreen' || k === 'flag') && S.level.mig && S.t >= S.level.mig.rel - 1e-9) return false;
+  if (k === 'reserved' && S.started) return false;               // reservations are bought ahead of time
   if (S[k]) return false;
   if (k === 'canary' && S.deployed) return false;              // the strategy is chosen before the deploy starts
   return afford(S, POLICY[k].price);
 }
 function buyPolicy(S, k){
+  if (k === 'reserved') { if (!canPolicy(S, k)) return false; pay(S, POLICY[k].price); S.reserved = true; for (const x of SERVERS) if (S.comps[x] && !S.comps[x].auto) S.comps[x].res = true; return true; } // a reservation covers the servers you commit to now
   if (k === 'degrade') { S.degrade = !S.degrade; logE(S, S.degrade ? 'degradeOn' : 'degradeOff'); return true; }
+  if (k === 'index' || k === 'nfix') { if (!canPolicy(S, k)) return false; pay(S, POLICY[k].price); S[k] = true; S[k === 'index' ? 'idxT' : 'nfixT'] = S.t; if (S.started) logE(S, k === 'index' ? 'idxStart' : 'nfixStart'); return true; }
+  if (k === 'jwt' || k === 'spot' || k === 'asmax') { if (!canPolicy(S, k)) return false; S[k] = !S[k]; return true; }
+  if (k === 'leakfix') { if (!canPolicy(S, k)) return false; pay(S, POLICY[k].price); S.leakfix = true; S.leakfixT = S.t; if (S.started) logE(S, 'leakfixStart'); return true; }
+  if (k === 'revoke') {
+    if (!canPolicy(S, k)) return false; S.revoke = true; S.revokeT = S.t;
+    // sessions live in the database: delete the stolen ones. Signed tokens (JWT) can't be recalled one by one: rotate the key and everyone logs in again
+    if (S.jwt) { S.reloginT = S.t; logE(S, 'rotateKey'); page(S, 'rotateKey'); } else { logE(S, 'revokeDone'); page(S, 'revokeDone'); }
+    return true;
+  }
   if (k === 'jobprio') { S.jobprio = !S.jobprio; if (S.started) logE(S, S.jobprio ? 'prioOn' : 'prioOff'); return true; }
   if (k === 'shardkey' || k === 'ttl') {
     if (!canPolicy(S, k)) return false; S[k] = !S[k];
@@ -914,11 +998,38 @@ function buyPolicy(S, k){
   }
   if (!canPolicy(S, k)) return false; pay(S, POLICY[k].price); S[k] = true; return true;
 }
-function canRollback(S){ return S.rbT == null && SERVERS.some(s => S.comps[s] && S.comps[s].bug); }
+function upMul(S, c){ return c.auto ? (S.spot ? SPOT_K : AUTO_RATE) : c.res ? RESERVED_K : 1; }
+function canRollback(S){ return S.rbT == null && SERVERS.some(s => S.comps[s] && S.comps[s].bug) && !(S.level.mig && !S.expand); } // old code can't read a schema it doesn't know
 function rollback(S){ if (!canRollback(S)) return false; S.rbT = S.t + 6; logE(S, 'rbStart'); page(S, 'rbStart'); return true; }
 function clearBugs(S){ for (const s of SERVERS) if (S.comps[s]) S.comps[s].bug = false; S.rolledBack = true; S.rbT = null; }
 function start(S){ S.started = true; }
 function setSandbox(S, o){ if (S.sb) Object.assign(S.sb, o); }
+// v10 share link: a sandbox setup packed into the URL (?sb=…). Decoding never trusts the link: unknown keys are dropped, numbers clamped
+const SB_POL = () => LEVEL('sandbox').policies;
+function sbEncode(S){
+  const c = {}; for (const k in S.comps) if (!S.comps[k].auto) c[k] = S.comps[k].lvl;
+  const o = { r:S.sb.rps, w:Math.round(S.sb.write * 100), b:Math.round(S.sb.bot * 100), l:S.sb.lock ? 1 : 0, c, p:SB_POL().filter(k => S[k]) };
+  return encodeURIComponent(JSON.stringify(o));
+}
+function sbDecode(str){
+  try {
+    if (typeof str !== 'string' || str.length > 800) return null;
+    const o = JSON.parse(str);
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+    const num = (v, lo, hi, d) => Number.isFinite(+v) ? Math.min(hi, Math.max(lo, Math.round(+v))) : d;
+    const slots = LEVEL('sandbox').slots, c = {};
+    if (o.c && typeof o.c === 'object') for (const k of Object.keys(o.c)) if (slots.includes(k)) c[k] = num(o.c[k], 0, 2, 0);
+    if (!c.db) c.db = 0; // there is always a database
+    const p = Array.isArray(o.p) ? SB_POL().filter(k => o.p.includes(k)) : [];
+    return { rps:num(o.r, 0, 5000, 300), write:num(o.w, 0, 100, 20) / 100, bot:num(o.b, 0, 95, 0) / 100, lock:o.l === 1, comps:c, pols:p };
+  } catch (e) { return null; }
+}
+function sbApply(S, cfg){
+  for (const k of Object.keys(S.comps)) if (!(k in cfg.comps)) delete S.comps[k];
+  for (const [k, lv] of Object.entries(cfg.comps)) { if (!S.comps[k]) build(S, k); while (S.comps[k] && S.comps[k].lvl < lv) if (!upgrade(S, k)) break; }
+  for (const k of cfg.pols) if (!S[k]) buyPolicy(S, k);
+  setSandbox(S, { rps:cfg.rps, write:cfg.write, bot:cfg.bot, lock:cfg.lock });
+}
 function sbSpike(S){ if (S.sb) { S.sb.spike = 10; logE(S, 'n_spike'); page(S, 'n_spike'); } }
 function sbChaos(S){ const up = SERVERS.filter(s => S.comps[s] && S.comps[s].state === 'up'); if (!up.length) return false; crash(S, up[Math.floor(Math.random() * up.length)], 'chaos'); return true; }
 function sbFlush(S){ const c = S.comps.cache; if (!c || c.state !== 'up') return false; crash(S, 'cache', 'scripted'); logE(S, 'cacheRestart'); page(S, 'cacheRestart'); return true; }
@@ -972,6 +1083,15 @@ function step(S){
     else if (ev.k === 'stampede') { if (C.cache && C.cache.state === 'up') { C.cache.h *= 0.08; S.stampT = t; } logE(S, 'stampede'); page(S, 'stampede'); }
     else if (ev.k === 'zoneDown') { zoneKill(S); logE(S, 'zoneDown'); page(S, 'zoneDown'); }
     else if (ev.k === 'zoneUp') { S.zoneDown = false; logE(S, 'zoneUp'); page(S, 'zoneUp'); }
+    else if (ev.k === 'release') { // v10 night release: the new code has a bug in the new feature
+      S.deployed = true; S.deployAll = true; S.relT = t; for (const k of SERVERS) if (C[k]) C[k].bug = true;
+      if (S.flag) S.flagOn = true;
+      const k2 = S.flag ? 'relFlag' : S.bluegreen ? 'relBG' : 'release'; logE(S, k2); page(S, k2);
+    }
+    else if (ev.k === 'fixForward') { if (SERVERS.some(k => C[k] && C[k].bug)) { clearBugs(S); logE(S, 'fixForward'); page(S, 'fixForward'); } }
+    else if (ev.k === 'spotReclaim') { if (S.spot) { let n = 0; for (const k of SERVERS) if (C[k] && C[k].auto) { failAt(S, C[k].q.lr + C[k].q.lw, 'server', k); delete C[k]; n++; } if (n) { S.asCd = 0; S.stat.spotLost = n; logE(S, 'spotReclaim'); page(S, 'spotReclaim'); } } }
+    else if (ev.k === 'spotWarn') { if (S.spot && SERVERS.some(k => C[k] && C[k].auto)) { logE(S, 'spotWarn'); page(S, 'spotWarn'); } }
+    else if (ev.k === 'tokenLeak') { S.leakT = t; logE(S, 'tokenLeak'); page(S, 'tokenLeak'); }
     else { logE(S, ev.k); page(S, ev.k); }
   }
   // boot / reboot timers
@@ -982,7 +1102,40 @@ function step(S){
   // canary analysis: the canary's error rate is watched for a few seconds, then it is rolled back automatically
   if (S.canary && S.canaryT != null && !S.rolledBack && t >= S.canaryT + 5) { clearBugs(S); S.canaryT = null; logE(S, 'autoRollback'); page(S, 'autoRollback'); }
   if (S.rbT != null && t >= S.rbT) { clearBugs(S); logE(S, 'rbDone'); page(S, 'rbDone'); }
-  const slow = L.dbSlow && t >= L.dbSlow.t0 && t < L.dbSlow.t1 ? L.dbSlow.f : 1;
+  if (L.mig && S.relT != null && t >= S.relT + 3 && SERVERS.some(k => C[k] && C[k].bug)) {
+    // the error alert fires 3 s after the release. A flag just switches the feature off; blue-green switches traffic back to the old fleet,
+    // which only works when the old code can still read the new schema (expand/contract kept it compatible)
+    if (S.flagOn) { clearBugs(S); S.flagOn = false; logE(S, 'flagOff'); page(S, 'flagOff'); }
+    else if (S.bluegreen && S.expand) { clearBugs(S); logE(S, 'bgBack'); page(S, 'bgBack'); }
+    else if (S.bluegreen && !S.bgStuck) { S.bgStuck = true; logE(S, 'bgStuck'); page(S, 'bgStuck'); }
+  }
+  // v10 memory leak: every server leaks a little; when one runs out of memory it crashes and restarts. The fix stops the leak
+  if (L.leak) {
+    const fixed = S.leakfix && t - S.leakfixT >= LEAKFIX_T;
+    if (fixed && !S.leakFixedLogged) { S.leakFixedLogged = true; logE(S, 'leakfixDone'); page(S, 'leakfixDone'); }
+    for (const s of SERVERS) { const c = C[s]; if (!c) continue; c.leakK = 1;
+      if (c.state !== 'up') { if (c.leakAge != null) c.leakAge = 0; continue; } // a restart frees the memory
+      if (fixed || t < L.leak.t0) continue;
+      if (c.leakAge == null) c.leakAge = !c.auto && s in L.pre ? (SERVERS.indexOf(s) * 7) % LEAK_T : 0; // the first servers started at different times
+      c.leakAge += dt; c.leakK = Math.max(0.6, 1 - 0.4 * c.leakAge / LEAK_T); // garbage collection works harder as memory fills
+      if (c.leakAge >= LEAK_T) { c.leakAge = 0; c.oom = (c.oom || 0) + 1; S.stat.oomN++; crash(S, s, 'oom'); }
+    }
+  }
+  // v10 stolen session tokens: the attacker reads private data until the tokens stop working
+  if (L.tokLeak && S.leakT != null && !S.revoke) { S.exfil += dt; S.stat.exfilT += dt; }
+  let slow = L.dbSlow && t >= L.dbSlow.t0 && t < L.dbSlow.t1 ? L.dbSlow.f : 1;
+  // v10 slow search: without an index every search scans the table; the N+1 bug sends one query per result
+  if (L.scan) {
+    const idxDone = S.index && t - S.idxT >= IDX_BUILD, building = S.index && !idxDone;
+    if (S.index && S.idxDoneT == null && idxDone) { S.idxDoneT = t; logE(S, 'idxDone'); page(S, 'idxDone'); }
+    const nDone = S.nfix && t - S.nfixT >= NFIX_T;
+    if (S.nfix && S.nfixDoneT == null && nDone) { S.nfixDoneT = t; logE(S, 'nfixDone'); page(S, 'nfixDone'); }
+    if (!idxDone) { slow *= SCAN_F; if (S.started) S.stat.scanT += dt; }
+    if (building) slow *= IDX_LOAD;
+    if (L.nplus && !nDone) { slow /= L.nplus; if (S.started) S.stat.nplusT += dt; }
+  }
+  if (L.mig && S.expand && t >= L.mig.t0 && t < L.mig.t0 + L.mig.backfill) slow *= MIG_BACKFILL;
+  if (L.stuff && !S.jwt) slow *= SESS_DB; // every request looks its session up in the database
   const cut = S.degrade ? (L.cut || 0.3) : 0;
 
   // arrivals
@@ -994,6 +1147,7 @@ function step(S){
   let legitIn = 0; for (let k = 0; k <= MAXATT; k++) legitIn += att[k];
   S.tot.newUsers += att[0]; S.tot.attempts += legitIn;
   let lr = legitIn * (1 - w), lw = legitIn * w, b = botR * dt;
+  let stuffN = 0; if (L.stuff) { const sr = kf(L.stuff.rate, t) * dt; if (sr > 0) { S.stat.stuffT += dt; stuffN = sr * (S.loginrl ? LOGINRL : 1); b += stuffN; } } // every login attempt runs a slow password hash
   S.tot.botIn += b;
   const acc = S.acc; acc.inL += legitIn; acc.inB += b; acc.retry += legitIn - att[0];
 
@@ -1070,10 +1224,15 @@ function step(S){
   // connections each request needs = (share that waits on the DB) × (how long the DB takes): Little's law
   const brkOpen = S.breaker && S.brk === 'open', needConn = brkOpen ? 0 : S.dbFp * S.dbWp;
 
+  const offW = lr + lw; // what the servers are asked to do this tick (used by the payment model)
+  // v10: without an API gateway the app makes several calls per page; right after a key rotation everyone logs in again (slow hashes)
+  let srvK = L.chatty && !S.gateway ? 1 / L.chatty : 1;
+  if (stuffN > 0) { const cs = SERVERS.reduce((a, k) => a + (C[k] && C[k].state === 'up' ? TYPES.server.cap[C[k].lvl] : 0), 0); if (cs > 0) srvK *= Math.max(0.05, 1 - stuffN / dt * (HASH - 1) / cs); } // each attempt runs a slow password hash on a web server
+  if (S.reloginT > -99 && t < S.reloginT + RELOGIN_T) { srvK /= 1 + 0.3 * HASH * (1 - (t - S.reloginT) / RELOGIN_T); S.stat.reloginT = (S.stat.reloginT || 0) + dt; }
   // web servers
   let oLR = 0, oLW = 0, oB = 0, wSrv = 0, wSrvN = 0, tmoW = 0; const sOut = {};
   for (const s of srvs) {
-    const c = C[s], T = TYPES.server, capN = T.cap[c.lvl] * jobK, capW = capN / (1 - cut);
+    const c = C[s], T = TYPES.server, capN = T.cap[c.lvl] * jobK * (S.perkCap || 1) * (L.pay || L.chain ? S.payK : 1) * (L.leak ? (c.leakK || 1) : 1) * srvK, capW = capN / (1 - cut);
     const capP = needConn > 1e-9 ? POOL[c.lvl] / needConn : Infinity, capR = Math.min(capW, capP), cap = capR * dt;
     c.poolLim = capP < capW; c.poolUse = Math.min(POOL[c.lvl], (c.inR || 0) * needConn);
     const sh = targets.includes(s) ? T.cap[c.lvl] / capSum : 0, iL = lr * sh, iW = lw * sh, iB = b * sh;
@@ -1083,7 +1242,7 @@ function step(S){
     c.q.lr += iL; c.q.lw += iW; c.q.b += iB;
     const sv = serveQueue(c, cap), maxQ = capR * T.timeout, rem = c.q.lr + c.q.lw + c.q.b;
     if (rem > maxQ) { const k = maxQ / rem, lost = (c.q.lr + c.q.lw) * (1 - k); fail(lost, 'server', s); if (c.poolLim) S.stat.poolFail += lost; tmoW += c.q.lw * (1 - k); if (c.q.b > 0) S.stat.botFailSrv += c.q.b * (1 - k); c.q.lr *= k; c.q.lw *= k; c.q.b *= k; }
-    if (c.bug && (sv.lr + sv.lw) > 0) { const e = (L.deploy && L.deploy.err) || 0.6, bl = sv.lr * e, bw = sv.lw * e; fail(bl + bw, 'bug', s); sv.lr -= bl; sv.lw -= bw; }
+    if (c.bug && (sv.lr + sv.lw) > 0) { const e = L.mig ? L.mig.err * (S.flagOn ? 0.05 : 1) : (L.deploy && L.deploy.err) || 0.6, bl = sv.lr * e, bw = sv.lw * e; fail(bl + bw, 'bug', s); sv.lr -= bl; sv.lw -= bw; }
     if (c.poolLim) S.stat.poolT += dt / Math.max(1, srvs.length);
     const inAmt = iL + iW + iB, qA = c.q.lr + c.q.lw + c.q.b;
     c.inR = inAmt / dt; c.util = inAmt / cap; c.qLen = qA;
@@ -1096,6 +1255,32 @@ function step(S){
   const Wsrv = wSrvN > 0 ? wSrv / wSrvN : 0, outTot = oLR + oLW + oB;
   // static files the servers answered themselves (no CDN): done here, they never touch the cache or DB
   { const st = oLR * stFrac; if (st > 0) { success(st, 'st'); oLR -= st; } }
+  // v10 payments: a share of requests are checkouts that call an outside payment API and hold a server thread while they wait
+  if (L.pay) {
+    const P = L.pay, Wp = kf(P.lat, t); S.payW = Wp;
+    // circuit breaker on the payment call
+    if (S.breaker) {
+      const sick = Wp > 0.8;
+      if (S.pbrk === 'closed' && sick && t >= P.t0) { S.pbrk = 'open'; S.pbrkT = t; logE(S, 'pbrkOpen'); S.stat.pbrkOpenN = (S.stat.pbrkOpenN || 0) + 1; page(S, 'pbrkOpen'); }
+      else if (S.pbrk === 'open' && t - S.pbrkT >= BRK_WAIT) S.pbrk = 'half';
+      else if (S.pbrk === 'half') { if (sick) { S.pbrk = 'open'; S.pbrkT = t; } else { S.pbrk = 'closed'; logE(S, 'pbrkClose'); } }
+    }
+    const co = (oLR + oLW) * P.f, open = S.breaker && S.pbrk === 'open', half = S.breaker && S.pbrk === 'half';
+    const Weff = open ? 0 : S.paytmo ? Math.min(Wp, PAY_TMO) : Wp; // how long a server thread waits for each checkout
+    const lost = open || Wp > (S.paytmo ? PAY_TMO : TYPES.server.timeout); // the user's checkout fails (fast or after waiting)
+    const conc = Math.max(1e-9, capSum * SRV_T * (S.perkCap || 1));          // threads across the web servers
+    // threads held = checkouts offered × how long each waits (Little's law); half-open lets only a few probes through
+    let extra = (offW * P.f / dt) * (half ? BRK_PROBE : 1) * Math.max(0, Weff - PAY_OK) / conc, coFail = lost ? co : 0;
+    if (S.bulkhead && extra > BULK) { const ok = BULK / extra; if (!lost) coFail = co * (1 - ok); extra = BULK; } // checkouts beyond their pool are refused; browsing keeps the rest
+    const k1 = Math.max(0.05, 1 - extra); S.payK += (k1 - S.payK) * Math.min(1, dt / 0.5); if (extra > BULK + 0.05) S.stat.payHoldT += dt; // more threads waiting than a bulkhead would ever allow
+    if (coFail > 0) { const fR = oLR / Math.max(1e-9, oLR + oLW); fail(coFail, 'payment', null); oLR -= coFail * fR; oLW -= coFail * (1 - fR); }
+  }
+  // v10 microservices: every page calls three internal services in turn and holds a server thread while it waits
+  if (L.chain) {
+    let held = 0; for (const id of CHAIN) { const W = kf(L.chain[id], t); S.svcW[id] = W; held += Math.max(0, (S['fb_' + id] ? Math.min(W, FB_T) : W) - 0.03); }
+    const conc = Math.max(1e-9, capSum * SRV_T * (S.perkCap || 1)), extra = (offW / dt) * held / conc;
+    const k1 = Math.max(0.05, 1 - extra); S.payK += (k1 - S.payK) * Math.min(1, dt / 0.5); if (extra > 0.45) S.stat.chainHoldT += dt;
+  }
   const srvOut = oLR + oLW;
   const fanout = (to, l, bb) => { if (l + bb <= 1e-12 || outTot <= 0) return; for (const s of srvs) { const f = sOut[s] / outTot; if (f > 0) fl(s + '>' + to, l * f, bb * f); } };
   // v9 live chat: a message reaches only the viewers connected to the same server, unless a broker copies it to every server
@@ -1132,7 +1317,7 @@ function step(S){
   if (ca) {
     fanout('cache', oLR, bDb0);
     if (ca.state === 'up') {
-      const T = TYPES.cache, capR = T.cap[ca.lvl], cap = capR * dt, handled = Math.min(oLR, cap), hits = handled * ca.h, hT = T.hit[ca.lvl] * (S.ttl ? TTL_SHORT_HIT : 1);
+      const T = TYPES.cache, capR = T.cap[ca.lvl], cap = capR * dt, handled = Math.min(oLR, cap), hits = handled * ca.h, hT = T.hit[ca.lvl] * (S.ttl ? TTL_SHORT_HIT : 1) * (L.hitMul || 1);
       success(hits, 'hit'); mR = oLR - hits;
       // a long TTL keeps serving the old value after the data changed
       ca.staleF = fr ? L.fresh.c * (S.ttl ? 0.1 : 1) : 0; if (ca.staleF) { const st = hits * ca.staleF; S.tot.staleC += st; acc.stale += st; }
@@ -1153,6 +1338,8 @@ function step(S){
       const T = TYPES.queue, capR = T.cap[mq.lvl], cap = capR * dt, room = T.buf[mq.lvl] - mq.buf;
       const a = Math.max(0, Math.min(oLW, cap, room));
       mq.buf += a; success(a, 'wMq'); dW = oLW - a; fanout('mq', a, 0);
+      if (S.bp && dW > 0) { fail(dW, 'shed', 'mq'); S.stat.shedN += dW; dW = 0; }
+      else if (L.sla && dW > 0) S.stat.overW += dW; // backpressure: a full queue says "try later" (HTTP 429) instead of pushing writes straight at the DB
       mq.inR = oLW / dt; mq.util = oLW / cap; mq.over = oLW > cap * 1.02 || room < cap; Wmq = stageW(T.base, mq.inR, capR); mq.W = Wmq;
     } else { mq.inR = 0; mq.util = 0; mq.over = false; mq.W = 0; }
   }
@@ -1219,8 +1406,12 @@ function step(S){
   // primary database(s)
   const wcost = 2 + 8 * lock, qcost = 0.5 + 0.5 * lock, rc = 1 - cut;
   const primary = (k, iL, iB, iW, mqf) => {
-    const P = C[k], T = TYPES[P.type], capR = T.cap[P.lvl] * (k === 'db' ? slow : 1), cap = capR * dt;
+    const P = C[k], T = TYPES[P.type], capR = T.cap[P.lvl] * (k === 'db' ? slow : 1) * (S.perkDb || 1), cap = capR * dt;
     if (P.state !== 'up') { fail(iW, 'db_write', k); P.inR = 0; P.util = 0; P.over = false; P.W = 0; P.qLen = 0; return; }
+    if (L.mig && k === 'db' && !S.expand && t >= L.mig.t0 && t < L.mig.t0 + L.mig.lock) {
+      // ALTER TABLE takes a lock on the busy table: every query that touches it waits and times out
+      const lk = iL * L.mig.share; fail(iW + lk, 'mig', 'db'); iW = 0; iL -= lk; S.stat.migLockT += dt; P.migLock = true;
+    } else P.migLock = false;
     P.q.lr += iL; P.q.b += iB; P.q.lw += iW;
     if (iW > 0) fanout(k, iW, 0);
     const units = () => P.q.lr * rc + P.q.b + P.q.lw * wcost + P.q.qw * qcost;
@@ -1238,9 +1429,23 @@ function step(S){
     P.inR = inU / dt; P.util = inU / cap; P.qLen = qA;
     P.W = Math.min(T.timeout, stageW(T.base, P.inR, capR) + qA / capR); P.over = inU > cap && R > 0.5 * maxU;
   };
+  let mqf = 1, buf0 = mq ? mq.buf : 0;
+  if (L.poison && mq && t >= L.poison.t0) {
+    // a few orders are malformed and can never be processed. Without a dead-letter queue consumers retry them forever
+    mqf = S.dlq ? 1 : Math.max(0.12, 1 - S.stuck * POISON_BLOCK); if (!S.dlq && S.stuck > 1) S.stat.poisonT += dt;
+  }
   if (S.jobDb > 0 && C.db.state === 'up') { C.db.q.qw += S.jobDb; S.jobDb = 0; } // the job's writes wait their turn on the primary
   if (d2) { primary('db', ...pIn.db, ks('db')); primary('db2', ...pIn.db2, ks('db2')); }
-  else primary('db', pIn.db[0], pIn.db[1], pIn.db[2], 1);
+  else primary('db', pIn.db[0], pIn.db[1], pIn.db[2], mqf);
+  if (L.poison && mq) {
+    const drained = Math.max(0, buf0 - mq.buf);
+    if (t >= L.poison.t0) { const bad = drained * L.poison.p; if (S.dlq) S.dlqN += bad; else S.stuck += bad; }
+    const up = mq.state === 'up' && C.db.state === 'up';
+    if (up) { const rate = drained / dt; S.drainR = S.drainR == null ? rate : S.drainR + (rate - S.drainR) * Math.min(1, dt / 2); S.lag = mq.buf / Math.max(1, S.drainR); }
+    else if (mq.buf > 1) S.lag += dt; // nothing drains: the oldest order just gets older
+    S.lagMax = Math.max(S.lagMax, S.lag);
+    if (S.started && S.lag > L.sla) S.lagOver += dt;
+  }
   // the many requests that waited on one coalesced fetch get the answer when it lands
   if (coal > 0) {
     const ok = cPass * (d2 ? ['db', 'db2'].reduce((a, k) => a + (C[k].state === 'up' ? ks(k) : 0), 0) : readers.length ? 1 : 0);
@@ -1264,7 +1469,7 @@ function step(S){
       // new machines use the same size as your biggest server (the launch template). They are rented on demand:
       // nothing to buy, but they cost more per second than servers you own
       const nx = SERVERS.find(k => !C[k] && slotAllowed(S, k)), lv = Math.max(0, ...SERVERS.filter(k => C[k]).map(k => C[k].lvl));
-      if (nx && S.money > 0) { const c = newComp('server', nx, lv, true); c.auto = true; if (S.deployAll && !S.rolledBack && S.rbT == null) c.bug = true; C[nx] = c; logE(S, 'scaleOut', nx); page(S, 'scaleOut', nx); S.asCd = 3; S.asHot = 0; }
+      if (nx && S.money > 0 && !(S.asmax && SERVERS.filter(k => C[k] && C[k].auto).length >= 2)) { const c = newComp('server', nx, lv, true); c.auto = true; if (S.deployAll && !S.rolledBack && S.rbT == null) c.bug = true; C[nx] = c; logE(S, 'scaleOut', nx); page(S, 'scaleOut', nx); S.asCd = 3; S.asHot = 0; }
     } else if (S.asCold >= 12 && S.asCd <= 0) {
       const old = [...SERVERS].reverse().find(k => C[k] && C[k].auto);
       if (old) { failAt(S, C[old].q.lr + C[old].q.lw, 'server', old); delete C[old]; logE(S, 'scaleIn', old); page(S, 'scaleIn', old); S.asCd = 3; S.asCold = 0; }
@@ -1286,7 +1491,7 @@ function step(S){
   // money
   S.tot.success += succ;
   if (!S.sb) {
-    let up = 0; for (const k in C) up += TYPES[C[k].type].upkeep[C[k].lvl] * (C[k].auto ? AUTO_RATE : 1);
+    let up = 0; for (const k in C) up += TYPES[C[k].type].upkeep[C[k].lvl] * upMul(S, C[k]);
     if (S.perkUp) up *= S.perkUp;
     if (S.shift > 1) up *= 1 + 0.12 * (S.shift - 1); // on-call: later shifts run on pricier hardware and longer hours
     const rev = L.rev * (S.degrade ? 1 - (L.cutRev || 0.15) : 1) * (S.perkRev || 1);
@@ -1340,11 +1545,17 @@ function servedOf(S){
   return S.tot.success + b > 0 ? ok / (S.tot.success + b) : 1;
 }
 const jobLate = S => !!S.level.job && (S.jobDoneT == null || S.jobDoneT > S.level.job.due + 1e-9);
+const lagLate = S => !!S.level.sla && S.lagOver > 5; // orders waited longer than the promise for more than 5 s
 function grade(S){
   const L = S.level, served = servedOf(S);
   let stars = 0;
   if (S.over !== 'bankrupt') { if (served >= L.goal[0]) stars = 1; if (served >= L.goal[1]) stars = 2; if (stars === 2 && S.money >= L.moneyGoal) stars = 3; }
-  if (jobLate(S) && stars > 1) stars = 1; // the bank deadline was missed: the night was not a success
+  if ((jobLate(S) || lagLate(S)) && stars > 1) stars = 1;
+  if (L.leak && stars >= 2 && !(S.leakfix && S.t - S.leakfixT >= LEAKFIX_T)) stars = 1; // more servers hide a leak; only the fix ends it
+  if (L.moneyMid && stars >= 2 && S.money < L.moneyMid) stars = 1; // the bill incident: ★★ also needs the bill under control
+  if (L.tokLeak && S.stat.exfilT > 8 && stars > 1) stars = 1; // customer data leaked for too long
+  if (L.tokLeak && S.stat.exfilT > 30) stars = 0;
+  if (L.sla && S.lagOver > 30) stars = 0; // orders sat in the queue for minutes: customers gave up on the shop // the bank deadline was missed: the night was not a success
   // SLO = the ★★ goal. The error budget is the failure it allows; 100% means the budget is gone
   const budget = L.goal[1] < 1 ? (1 - served) / (1 - L.goal[1]) : 0, stale = S.tot.success > 0 ? (S.tot.staleC + S.tot.staleR) / S.tot.success : 0;
   return { job: L.job ? Math.min(1, S.jobDone / L.job.units) : null, served, stars, money:S.money, lost:S.tot.lost, peak:S.peak, worstP99:S.worstP99, slaSec:S.slaSec, crashes:S.tot.crashes, result:S.over, budget, stale };
@@ -1365,6 +1576,11 @@ function diagnose(S){
   if (S.over === 'bankrupt') out.push('bankrupt');
   const total = Object.values(fb).reduce((a, b) => a + b, 0);
   const staleBad = L.fresh && S.tot.success > 0 && (S.tot.staleC + S.tot.staleR) / S.tot.success > 0.015;
+  // v10: order lag has no failures to count, so check it before the early "clean" exit
+  if (L.tokLeak && st.exfilT > 3) out.push('exfil');
+  if (L.moneyMid && S.money < L.moneyGoal && S.over !== 'bankrupt') out.push('bill');
+  if (L.leak && !(S.leakfix && S.t - S.leakfixT >= LEAKFIX_T) && S.over !== 'bankrupt' && !out.length && st.oomN > 0) out.push(S.logs ? 'oom' : 'oomBlind');
+  if (L.sla && (lagLate(S) || st.poisonT > 5)) { if (st.poisonT > 5) out.push('poison'); else out.push('lag'); }
   if (total < 0.005 * Math.max(1, S.tot.newUsers) && !staleBad && !jobLate(S)) { if (!out.length) out.push('clean'); return out; }
   const botShareSrv = st.srvAll > 0 ? st.srvB / st.srvAll : 0, botShareDb = st.dbAll > 0 ? st.dbB / st.dbAll : 0;
   const stages = Object.entries(fb).sort((a, b) => b[1] - a[1]);
@@ -1376,9 +1592,12 @@ function diagnose(S){
     else if (k === 'server' || k === 'noServer') c = st.noLBFail > 0.5 * amt ? 'noLB' : (botShareSrv > 0.3 ? 'bots' : 'servers');
     else if (k === 'db_read') c = st.zoneDb > 0.5 * amt && !S.stat.failovers ? 'zoneDb' : !S.coalesce && st.stampFail > 0.4 * amt ? 'stampede' : st.coldFail > 0.4 * amt ? 'cacheCold' : (botShareDb > 0.3 ? 'bots' : 'dbReads');
     else if (k === 'db_write') c = st.zoneDb > 0.5 * amt && !S.stat.failovers ? 'zoneDb' : L.hot ? (!S.comps.db2 ? 'needShard' : !S.shardkey ? 'hotKey' : 'shardLate') : (L.lock > 0 || (S.sb && S.sb.lock)) ? 'lock' : (L.dbSlow ? 'slowQuery' : 'dbWrites');
-    else if (k === 'bug') { if (S.canary) continue; c = 'bug'; } // a canary that caught the bug did its job
+    else if (k === 'bug') { if (S.canary || L.mig) continue; c = 'bug'; }
+    else if (k === 'mig') continue; // a canary that caught the bug did its job
     else if (k === 'breaker') c = 'breakerFast';
     else if (k === 'conn') c = 'conn';
+    else if (k === 'payment') c = S.paytmo || (S.breaker && S.stat.pbrkOpenN) ? 'payCut' : 'payDown';
+    else if (k === 'shed') c = 'shed';
     else if (k === 'fanout') c = S.comps.ps ? 'brokerDown' : 'noBroker';
     else if (k === 'broker') c = 'brokerCap';
     else if (k === 'far') c = S.comps.rg && !S.geodns ? 'noGeo' : 'far';
@@ -1413,6 +1632,17 @@ function diagnose(S){
   }
   // chat: messages that missed viewers on other servers set off the retry storm: that is the root cause
   if (L.ws && (fb.fanout || 0) > 0.05 * total) lead(out, [S.comps.ps ? 'brokerDown' : 'noBroker'], true);
+  // v10 root causes first: the slow search's table scans / N+1 bug, the payment call holding threads, a jammed or overflowing queue
+  if (L.scan) { const pre = []; if (st.scanT > 25) pre.push('noIndex'); if (L.nplus && st.nplusT > 25) pre.push('nPlus1'); lead(out, pre, pre.length > 0); }
+  if (L.pay && st.payHoldT > 3) lead(out, ['payHold'], true);
+  if (L.chain && st.chainHoldT > 3) lead(out, [S.tracing ? 'chainHold' : 'chainBlind'], true);
+  if (L.mig) { const pre = []; if (st.migLockT > 1) pre.push('migLock'); if ((fb.bug || 0) > 0.05 * total) pre.push(S.expand ? 'relBug' : 'relStuck'); lead(out, pre, pre.length > 0); }
+  const leakFixed = L.leak && S.leakfix && S.t - S.leakfixT >= LEAKFIX_T;
+  if (L.leak && st.oomN > 0) lead(out, [leakFixed ? 'oomLate' : S.logs ? 'oom' : 'oomBlind'], true);
+  if (L.stuff && !S.loginrl && st.stuffT > 5 && (fb.server || 0) + (fb.noServer || 0) > 0.05 * total) lead(out, ['stuffing'], true);
+  if (L.stuff && S.stat.reloginT > 1 && S.jwt && (fb.server || 0) > 0.02 * total) lead(out, ['relogin'], false);
+  if (L.sla && !S.bp && st.overW > 0.05 * Math.max(1, total)) lead(out, ['overflow'], false);
+  if (L.sla && st.poisonT > 5) lead(out, ['poison'], true); // poison messages are the root cause: the overflow follows from them
   if (L.job && !out.includes('clean')) { const pre = [];
     if (S.comps.wk && !S.comps.mq) pre.push('workerNoQueue');
     if (S.stat.jobSrvT > 5 && (fb.server || 0) + (fb.noServer || 0) > 0.02 * Math.max(1, S.tot.newUsers)) pre.push('jobOnWeb');
@@ -1460,6 +1690,14 @@ const PLANS = {
   chat: [[25,'build','ps'],[25,'build','s1'],[25,'build','s2'],[25,'build','s3'],[25,'upgrade','s1'],[25,'upgrade','s2'],[25,'upgrade','s3']],
   batch: [[15,'build','mq'],[15,'build','wk'],[15,'upgrade','wk']],
   global: [[0,'build','cdn'],[0,'build','rg'],[0,'policy','geodns']],
+  search: [[0,'policy','index'],[0,'policy','nfix']],
+  orders: [[0,'policy','dlq'],[0,'upgrade','db']],
+  payment: [[0,'policy','bulkhead']],
+  micro: [[0,'policy','tracing'],[50,'policy','fb_rev']],
+  migrate: [[0,'policy','expand'],[0,'policy','flag']],
+  bill: [[0,'policy','reserved'],[0,'policy','spot'],[0,'policy','asmax'],[0,'build','lim']],
+  observe: [[0,'policy','metrics'],[0,'policy','alerts'],[0,'policy','logs'],[0,'policy','leakfix']],
+  security: [[0,'policy','loginrl'],[61,'policy','revoke']],
   ddos: [[0,'build','lim'],[0,'upgrade','lim'],[0,'build','s2'],[0,'build','s3'],[0,'build','s4'],[0,'build','s5'],[0,'upgrade','db'],
         [86,'upgrade','s0'],[88,'upgrade','s1'],[90,'upgrade','s2'],[92,'upgrade','s3']],
 };
@@ -1538,6 +1776,14 @@ function runTests(){
     STAIRS.chat = [[], [[0,'upgrade','s0']], [[0,'build','ps'],[0,'upgrade','s0'],[0,'build','s1'],[0,'upgrade','s1'],[0,'upgrade','s1']], PLANS.chat];
     STAIRS.batch = [[], [[0,'policy','jobprio']], [[0,'build','mq'],[0,'build','wk'],[0,'upgrade','wk'],[0,'upgrade','db']], PLANS.batch];
     STAIRS.global = [[], [[0,'build','cdn']], [[0,'build','rg'],[0,'upgrade','rg'],[0,'policy','geodns']], PLANS.global];
+    STAIRS.search = [[], [[22,'policy','index'],[22,'policy','nfix']], [[15,'policy','index'],[15,'policy','nfix']], PLANS.search];
+    STAIRS.orders = [[], [[0,'policy','dlq']], [[0,'policy','dlq'],[0,'upgrade','db'],[0,'upgrade','db']], PLANS.orders];
+    STAIRS.payment = [[], [[0,'policy','paytmo']], [[0,'policy','bulkhead'],[0,'build','s3'],[0,'build','s4']], PLANS.payment];
+    STAIRS.micro = [[], [[64,'policy','fb_rev']], [[0,'policy','fb_inv'],[0,'policy','fb_rev'],[0,'policy','fb_rec']], PLANS.micro];
+    STAIRS.migrate = [[], [[0,'policy','flag']], [[0,'policy','expand'],[0,'policy','bluegreen']], PLANS.migrate];
+    STAIRS.bill = [[[0,'build','s3'],[0,'build','s4'],[0,'build','s5'],[0,'upgrade','s3'],[0,'upgrade','s4'],[0,'upgrade','s5'],[0,'upgrade','s3'],[0,'upgrade','s4'],[0,'upgrade','s5']], [], [[0,'policy','spot'],[0,'build','lim']], PLANS.bill];
+    STAIRS.observe = [[], [[0,'build','s3']], [[30,'policy','logs'],[30,'policy','leakfix']], PLANS.observe];
+    STAIRS.security = [[[0,'policy','loginrl']], [[0,'policy','loginrl'],[75,'policy','revoke']], [[0,'policy','loginrl'],[0,'policy','jwt'],[61,'policy','revoke']], PLANS.security];
     for (const id in STAIRS) { const st = STAIRS[id].map(p => runPlan(id, p).stars); ok(`Balance ${id}: stars climb 0 → 1 → 2 → 3 (${st.join(',')})`, st.join() === '0,1,2,3'); }
     // v9 mechanics do what their cards say
     { const run = (plan, sec) => { const S = newGame('chat'); for (const p of plan) act(S, p[1], p[2]); start(S); for (let i = 0; i < sec * 10; i++) step(S); return S; };
@@ -1556,6 +1802,36 @@ function runTests(){
       const noGeo = run([[0,'build','rg'],[0,'upgrade','rg']]), cdn = run([[0,'build','cdn']]), none = run([]);
       ok('Global: without GeoDNS the region gets no users', noGeo.comps.rg.inR === 0 && (noGeo.stat.far || 0) > 0);
       ok('Global: a CDN halves the overseas users who give up', cdn.stat.far < none.stat.far * 0.6, Math.round(cdn.stat.far) + ' vs ' + Math.round(none.stat.far)); }
+    // v10 share link
+    { const S = newGame('sandbox'); build(S, 's2'); upgrade(S, 's2'); build(S, 'r0'); buyPolicy(S, 'breaker'); setSandbox(S, { rps:1200, write:0.35, bot:0.1, lock:true });
+      const cfg = sbDecode(decodeURIComponent(sbEncode(S))), S2 = newGame('sandbox'); sbApply(S2, cfg);
+      ok('Share link: a sandbox setup survives the round trip', S2.comps.s2 && S2.comps.s2.lvl === 1 && S2.comps.r0 && S2.breaker && S2.sb.rps === 1200 && S2.sb.lock && Math.abs(S2.sb.write - 0.35) < 1e-9, JSON.stringify(cfg.comps));
+      const bad = sbDecode('{"r":1e9,"w":-5,"c":{"s0":99,"evil":2,"__proto__":{"x":1}},"p":["breaker","eval"]}');
+      ok('Share link: hostile input is clamped and filtered', bad && bad.rps === 5000 && bad.write === 0 && bad.comps.s0 === 2 && !('evil' in bad.comps) && bad.pols.join() === 'breaker' && sbDecode('%%%') === null, JSON.stringify(bad)); }
+    // v10 mechanics
+    { const run = (id, plan, sec) => { const S = newGame(id); for (const p of plan) act(S, p[1], p[2]); start(S); for (let i = 0; i < sec * 10; i++) step(S); return S; };
+      const a = run('search', [[0,'policy','index']], 10), b = run('search', [[0,'policy','index']], 25);
+      ok('Search: an index takes 20 s to build, then the table scans stop', a.idxDoneT == null && Math.abs(b.idxDoneT - IDX_BUILD) < 0.11 && b.stat.scanT < 20.2, b.idxDoneT);
+      const o1 = run('orders', [], 110), o2 = run('orders', [[0,'policy','dlq']], 110);
+      ok('Orders: poison messages retried forever jam the consumers; a dead-letter queue sets them aside', o1.stuck > 50 && o2.stuck === 0 && o2.dlqN > 50, Math.round(o1.stuck) + ' stuck vs ' + Math.round(o2.dlqN) + ' in DLQ');
+      ok('Orders: a jammed queue makes customers wait far past the promise', o1.lagMax > 60 && o2.lagMax < o1.lagMax / 3, o1.lagMax.toFixed(0) + ' s vs ' + o2.lagMax.toFixed(0) + ' s');
+      const p0 = run('payment', [], 50), p1 = run('payment', [[0,'policy','bulkhead']], 50);
+      ok('Payment: a slow provider ties up server threads; a bulkhead caps how many it can hold', p0.stat.payHoldT > 3 && p1.payK >= 1 - BULK - 0.01 && p1.stat.payHoldT === 0, p0.stat.payHoldT.toFixed(1) + ' s held vs ' + p1.payK.toFixed(2));
+      const p2 = run('payment', [[0,'policy','breaker']], 50);
+      ok('Payment: an open breaker fails checkouts at once and frees the threads', p2.pbrk !== 'closed' && p2.payK > 0.99, p2.pbrk); }
+    { const run = (id, plan, sec) => { const S = newGame(id); for (const p of plan) act(S, p[1], p[2]); start(S); for (let i = 0; i < sec * 10; i++) step(S); return S; };
+      const m1 = run('micro', [], 70), m2 = run('micro', [[0,'policy','fb_rev']], 70);
+      ok('Micro: a slow service holds every page; a fallback on that service frees the threads', m1.payK < 0.3 && m2.payK > 0.6, m1.payK.toFixed(2) + ' vs ' + m2.payK.toFixed(2));
+      const g1 = run('migrate', [], 45), g2 = run('migrate', [[0,'policy','expand']], 45);
+      ok('Migrate: a locking schema change fails queries; expand/contract does not lock', g1.stat.migLockT > 10 && g2.stat.migLockT === 0, g1.stat.migLockT.toFixed(1));
+      const g3 = run('migrate', [], 65); ok('Migrate: without a compatible schema the release cannot be rolled back', g3.deployed && !canRollback(g3), '');
+      const b1 = run('bill', [[0,'policy','spot']], 100); ok('Bill: spot servers are taken back at 09:01:35', b1.stat.spotLost > 0 && !SERVERS.some(k => b1.comps[k] && b1.comps[k].auto && b1.comps[k].state === 'up' && b1.t < 96), b1.stat.spotLost);
+      const o1 = run('observe', [[0, 'build', 's3']], 80); ok('Observe: the leak crashes servers again and again (out of memory)', o1.stat.oomN >= 4, o1.stat.oomN);
+      { const S = newGame('observe'); build(S, 's3'); S.started = true; while (S.t < 12) step(S); ok('Observe: a server built later starts with fresh memory', S.comps.s3.leakAge < 3, S.comps.s3.leakAge); }
+      const o2 = run('observe', [[0,'policy','leakfix']], 5); ok('Observe: the leak fix needs logs first', !o2.leakfix, '');
+      const x1 = run('security', [[0,'policy','loginrl']], 90), x2 = run('security', [[0,'policy','loginrl'],[0,'policy','jwt']], 59);
+      ok('Security: stolen tokens leak data until revoked', x1.stat.exfilT > 25, x1.stat.exfilT.toFixed(0));
+      act(x2, 'policy', 'revoke'); ok('Security: revoke is only possible once the leak is found', !x2.revoke, ''); }
     // v9 review regressions
     { const S = newGame('batch'); act(S, 'remove', 's1'); act(S, 'remove', 's2'); start(S); while (S.t < 40) step(S);
       ok('Batch: a normal-priority job on one server cannot go faster than that server', S.jobDone <= TYPES.server.cap[S.comps.s0.lvl] * 0.9 * (S.t - S.level.job.t0) / JOB_WEB + 1, Math.round(S.jobDone));
@@ -1564,7 +1840,8 @@ function runTests(){
     { const p = newGame(genIncident(4242, { mode:'oncall', n:1 })); for (const s of ['s1', 's2']) act(p, 'build', s); start(p); p.comps.s2.auto = true; while (!p.over) step(p);
       const nx = oncallShift(p, 2, 777); const m0 = nx.money; act(nx, 'remove', 's1');
       ok('On-call: removing last shift\'s hardware refunds nothing', nx.money === m0, nx.money - m0);
-      ok('On-call: rented autoscale servers are not carried into the next shift', !nx.comps.s2); }
+      ok('On-call: rented autoscale servers are not carried into the next shift', !nx.comps.s2);
+      applyPerk(nx, 'tune', 1); const nx2 = oncallShift(nx, 3, 778); ok('On-call: tuning perks carry over to later shifts', nx2.perkCap > 1.14); }
   }
   { // the new mechanics do what their cards say
     const mk = (pol) => { const S = newGame('slowdb'); if (pol) buyPolicy(S, 'breaker'); start(S); for (let i = 0; i < 450; i++) step(S); return S; };
@@ -1609,7 +1886,7 @@ function runTests(){
   for (const L of LEVELS) {
     if (L.id === 'sandbox') continue;
     const d = runPlan(L.id, []), p = runPlan(L.id, PLANS[L.id]);
-    ok(`Balance ${L.id}: doing nothing fails (${(d.served * 100).toFixed(1)}%, ${d.stars}★)`, d.stars === 0);
+    ok(`Balance ${L.id}: doing nothing fails (${(d.served * 100).toFixed(1)}%, ${d.stars}★)`, d.stars === 0 || (!!L.moneyMid && d.stars <= 1)); // the bill incident already has autoscaling: doing nothing works, but costs too much
     ok(`Balance ${L.id}: a good plan clears ≥2★ (${(p.served * 100).toFixed(1)}%, $${Math.round(p.money)}, ${p.stars}★)`, p.stars >= 2 && !p.failedActs.length, p.failedActs.join(','));
   }
   // v9: generated incidents
@@ -1634,9 +1911,9 @@ function runTests(){
   return R;
 }
 
-return { slotAllowed, PENALTY, DT, TYPES, SLOTS, SLOT_TYPE, SERVERS, REPLICAS, LEVELS, LEVEL, BACKOFF_PRICE, POOL, POLICY, AUTO_RATE, kf, stageW, zoneOf, zoneC, freshOn, NEW8, FAILOVER, TTL_SHORT_HIT,
+return { upMul, slotAllowed, PENALTY, DT, TYPES, SLOTS, SLOT_TYPE, SERVERS, REPLICAS, LEVELS, LEVEL, BACKOFF_PRICE, POOL, POLICY, AUTO_RATE, kf, stageW, zoneOf, zoneC, freshOn, NEW8, FAILOVER, TTL_SHORT_HIT,
   newGame, start, step, build, canBuild, upgrade, upgradeCost, remove, canRemove, refund, buyBackoff, buyPolicy, canPolicy, rollback, canRollback, setSandbox, sbSpike, sbChaos, sbFlush,
-  grade, servedOf, diagnose, runPlan, PLANS, SHORTCUTS, runTests, inSystem, CONN, jobLate,
+  grade, servedOf, diagnose, runPlan, PLANS, SHORTCUTS, runTests, inSystem, CONN, jobLate, lagLate, sbEncode, sbDecode, sbApply, IDX_BUILD, NFIX_T, CHAIN, FB_T, LEAK_T, LEAKFIX_T, RELOGIN_T,
   genIncident, expertPlan, runGen, oncallShift, perkChoices, applyPerk, PERKS, ONCALL_PAY, CHALLENGES, challengeLevel, CH_OK, CH_PLANS, act, mulberry };
 })();
 if (typeof module !== 'undefined') module.exports = BT;
@@ -1761,6 +2038,142 @@ en: {
   zoneNoPower:"No power in zone A. Wait until it comes back.",
   co_shard:"Peak {p} req/s, mostly writes. One database cannot take them all.",
   co_zone:"Peak {p} req/s. Zone B servers alone can take {c}.",
+  L_micro_t:"Microservices", L_micro_tag:"One slow service, and every page waits for it.",
+  L_micro_story:"The app is now split into services. Every product page calls three of them in turn: inventory, reviews and recommendations. From 14:00 one of them gets slower and slower, until each call takes over a second. The web servers hold a thread for each page while they wait, so one slow service can stall the whole site.",
+  L_micro_hint:"Find out which service is slow before you act: distributed tracing shows how long each call takes. Then give that one call a fallback, so pages render without it.",
+  ev_n_svcslow:"Pages got slow. Something downstream is dragging", 
+  L_migrate_t:"Night Migration", L_migrate_tag:"A schema change and a release, without taking the site down.",
+  L_migrate_story:"At 02:00:30 the database schema changes: the price column on the busiest table switches from whole numbers to decimals. At 02:01:00 the new release that reads decimals goes live. The release has a bug in the new feature, so about half of the requests that use it fail.",
+  L_migrate_hint:"A plain ALTER TABLE locks the table while it runs. Expand/contract adds a new column beside the old one without a lock, so the old code keeps working. With that in place, a feature flag or blue-green can undo the bad release in seconds.",
+  ev_migStart:"Schema migration started", ev_release:"New release is live for everyone", ev_relFlag:"New release is live, new feature on for 5% of users", ev_relBG:"New release is live on the green fleet",
+  ev_flagOff:"Error alert: the feature flag was switched off", ev_bgBack:"Error alert: traffic switched back to the blue fleet", ev_bgStuck:"Switch-back failed: the old code can't read the new schema",
+  ev_fixForward:"A hotfix shipped (fix forward)",
+  L_bill_t:"Cloud Bill", L_bill_tag:"The site stays up. The question is what it costs.",
+  L_bill_story:"A normal busy day. Autoscaling is already on, so the site will cope. But every on-demand server costs 60% more than one you own, and finance wants the bill down. Just before 09:02 a scraper starts hammering the site.",
+  L_bill_hint:"Reserve the servers you always need (cheaper, paid up front), use spot servers for the peak (cheap, but the cloud can take them back) and cap how far autoscaling can go. A scraper is not customers: block it with the rate limiter instead of renting servers for it.",
+  ev_n_busy:"The morning peak is here", ev_spotReclaim:"The cloud took the spot servers back", ev_n_scraper:"A scraper is hammering the site",
+  L_observe_t:"Flying Blind", L_observe_tag:"Something is wrong, and you can't see it.",
+  L_observe_story:"A new release went out an hour ago. You have no dashboards, no alerts and no logs, only users complaining. The release leaks memory: every server slowly runs out and crashes, then restarts and starts leaking again.",
+  L_observe_hint:"First get eyes: metrics show the load on each box, alerts tell you when something crashes, logs show why. The logs will point at the leak. Then ship the fix.",
+  ev_leakfixStart:"Leak fix is rolling out", ev_leakfixDone:"Leak fix live: memory is stable",
+  L_security_t:"Login Attack", L_security_tag:"Attackers try stolen passwords, then steal sessions.",
+  L_security_story:"At 22:00:25 attackers start trying username and password pairs leaked from other sites (credential stuffing). Every attempt runs a slow password hash on your servers. At 22:01:00 a logging bug is found: it wrote session tokens to a log file that leaked, and someone is using them.",
+  L_security_hint:"An IP limit alone won't stop it: the attack comes from thousands of addresses and tries each account only once or twice. Turn on login bot defence. When the tokens leak, revoke them at once. How hard that is depends on sessions vs JWT.",
+  ev_n_stuff:"Login attempts are surging", ev_tokenLeak:"Leaked session tokens are being used", ev_rotateKey:"Signing key rotated: every user must log in again", ev_revokeDone:"Stolen sessions deleted",
+  pol_gateway:"API gateway", pold_gateway:"One entry point that checks the login once and fetches a page's data in one call, instead of several calls from the app.",
+  pol_tracing:"Distributed tracing", pold_tracing:"Records how long each internal call takes for every request. Fixes nothing by itself.",
+  pol_fb_inv:"Fallback: inventory", pold_fb_inv:"If the inventory call takes over 50 ms, show the page without stock levels.",
+  pol_fb_rev:"Fallback: reviews", pold_fb_rev:"If the reviews call takes over 50 ms, show the page without reviews.",
+  pol_fb_rec:"Fallback: recommendations", pold_fb_rec:"If the recommendations call takes over 50 ms, show the page without them.",
+  pol_expand:"Expand/contract migration", pold_expand:"Add a new decimal column beside the old one without a lock, write both, copy data in the background, drop the old one later. Old and new code both work meanwhile.",
+  pol_bluegreen:"Blue-green deploy", pold_bluegreen:"Start the new release on a second fleet and move traffic over. If errors jump, move traffic back.",
+  pol_flag:"Feature flag", pold_flag:"Ship the new feature switched off, then turn it on for 5% of users. If errors jump, switch it off.",
+  pol_reserved:"Reserve servers", pold_reserved:"Pay up front for the servers you own and their upkeep drops to 55%. Only before the day starts.",
+  pol_spot:"Spot servers", pold_spot:"Autoscaled servers come from spare capacity at half the normal price. The cloud can take them back.",
+  pol_asmax:"Autoscale cap", pold_asmax:"Autoscaling may add at most 2 servers, whatever the load.",
+  pol_metrics:"Metrics", pold_metrics:"Dashboards: load on every box and the charts.",
+  pol_alerts:"Alerts", pold_alerts:"Pager messages when something crashes or recovers.",
+  pol_logs:"Logs", pold_logs:"Central logs: shows why a server crashed.",
+  pol_leakfix:"Ship leak fix", pold_leakfix:"Fix the memory leak and roll it out (15 s). Needs logs to find the bug.",
+  pol_loginrl:"Login bot defence", pold_loginrl:"Spots scripted logins (device and behaviour signals), asks suspicious ones for a CAPTCHA and refuses passwords known from breaches. Blocks most stuffing, from any address.",
+  pol_jwt:"Use JWT instead of sessions", pold_jwt:"Signed tokens: no database lookup per request, but one token can't be cancelled on its own. Choose before the day starts.",
+  pol_revoke:"Revoke stolen tokens", pold_revoke:"Sessions: delete the stolen ones. JWT: rotate the signing key, which logs everyone out.",
+  c_chainHold:"Every page waited on one slow service, so the web servers ran out of threads.", t_chainHold:"Give the slow call a fallback. Pages can render without it.",
+  c_chainBlind:"Pages stalled on a slow internal service, and nothing showed which one.", t_chainBlind:"Turn on distributed tracing to see which call is slow, then give that call a fallback.",
+  c_migLock:"The schema change locked the busiest table, so its queries timed out.", t_migLock:"Use an expand/contract migration: no lock, and old code keeps working.",
+  c_relBug:"The new release failed requests until it was undone.", t_relBug:"Put the feature behind a flag, or deploy blue-green, so it can be undone in seconds.",
+  c_relStuck:"The bad release could not be rolled back: the old code couldn't read the new schema.", t_relStuck:"Expand/contract keeps the schema readable by both versions, so you can always go back.",
+  c_oom:"Servers kept running out of memory and crashing: the release leaks.", t_oom:"Ship the leak fix. More servers or restarts only hide it.",
+  c_oomBlind:"Servers kept crashing, and nothing showed why.", t_oomBlind:"Turn on logs: they show OutOfMemoryError, which leads to the leak fix.",
+  c_stuffing:"Credential stuffing used up the servers: every attempt runs a slow password hash.", t_stuffing:"Turn on login bot defence. An IP limiter misses attacks spread over many addresses, and a per-account limit misses attacks that try each account only once.",
+  c_relogin:"After the key rotation every user logged in again at once, and the hashes swamped the servers.", t_relogin:"With sessions you can delete only the stolen tokens. JWT trades that for fewer database lookups.",
+  c_exfil:"Attackers used stolen tokens to read private data for {s} s.", t_exfil:"Revoke stolen tokens as soon as the leak is found. Every second counts.",
+  c_bill:"The site stayed up, but the bill was too high.", t_bill:"Reserve your base fleet, use spot servers for peaks, and cap autoscaling.",
+  mt_micro1:"Pages are slow, but which service is to blame? Turn on distributed tracing in Policies.",
+  mt_micro2:"Tracing shows each call's time on the board. When one starts climbing, give only that one a fallback, before the servers run out of threads.",
+  mt_migrate1:"The migration runs at 02:00:30. A plain ALTER TABLE locks the table. Pick expand/contract first.",
+  mt_migrate2:"The release at 02:01:00 has a bug. A feature flag limits who sees it, and blue-green can switch back.",
+  mt_bill1:"Autoscaling is on, so the site will cope. Watch the upkeep in the Mission panel instead.",
+  mt_bill2:"Reserve the base fleet before Start, and use spot servers for the autoscaled ones.", mt_bill3:"Later a scraper arrives. Autoscaling would happily rent servers for it. A rate limiter turns it away; an autoscale cap stops the bill running away.",
+  mt_observe1:"You can't see load or errors yet. Buy metrics, alerts and logs in Policies.",
+  mt_observe2:"When a server crashes, the logs say why. Then ship the leak fix.",
+  mt_security1:"Every login attempt costs about 6 normal requests of CPU. Login bot defence stops most of them before the hash.",
+  mt_security2:"Sessions or JWT? Decide before Start. When the tokens leak, press Revoke at once.",
+  k_svc:"Slowest service", k_mig:"Migration", k_spend:"Upkeep", k_exfil:"Data leaking",
+  svc_inv:"inventory", svc_rev:"reviews", svc_rec:"recommendations", svc_hidden:"unknown (no tracing)",
+  mig_wait:"at 02:00:30", mig_lock:"LOCKED", mig_bf:"copying data", mig_done:"done",
+  w_svc:"{n} {s}s", w_lock:"TABLE LOCKED", w_oom:"OUT OF MEMORY", w_leak:"TOKENS LEAKING", w_blind:"NO METRICS", w_spot:"SPOT",
+  rbSchema:"Rollback is impossible: the old code can't read the new schema.", blindChart:"No metrics", exfil_none:"none", exfil_s:"{s} s",
+  br_micro:"The product page is now built from several services owned by different teams.",
+  br_migrate:"The busiest table needs its price column changed to decimals.",
+  br_bill:"Finance is looking at the cloud bill.",
+  br_observe:"Users are complaining, and you have no dashboards yet.",
+  br_security:"Season finale: the site is big enough to attract attackers.",
+  ach_tracer:"Tracer", achd_tracer:"★★★ on Microservices", ach_nolock:"No Downtime", achd_nolock:"★★★ on Night Migration", ach_cfo:"Cost Cutter", achd_cfo:"★★★ on Cloud Bill", ach_eyes:"Eyes Open", achd_eyes:"★★★ on Flying Blind", ach_guard:"Gatekeeper", achd_guard:"★★★ on Login Attack",
+  L_search_t:"Slow Search", L_search_tag:"The evening sale meets a search with no index.",
+  L_search_story:"At 21:00 the evening sale starts and shoppers search a catalogue of millions of items. The products table has no index on the search column, so every search reads the whole table (a full table scan). The results page also has an N+1 bug: it runs one query for the list, then one more query for every item in it.",
+  L_search_hint:"A bigger database only hides the problem. Turn on query statistics to see what the database is doing, add the index (it takes 20 s to build online), and ship the N+1 fix.",
+  cd_search:"Sale starts in {t}", ev_n_sale2:"The evening sale started",
+  ev_idxStart:"Index build started (online, about 20 s)", ev_idxDone:"Index ready: searches no longer scan the table", ev_nfixStart:"N+1 fix is rolling out", ev_nfixDone:"N+1 fix live: one query per page",
+  L_orders_t:"Order Queue Jam", L_orders_tag:"Lunch orders pile up behind a few broken messages.",
+  L_orders_story:"Lunch orders go into a message queue and the order service writes them to the database. Customers are promised their order is confirmed within 20 s. From 12:00:10 a few malformed orders appear. They fail every time, and the consumers keep retrying them.",
+  L_orders_hint:"Watch the order lag in the Mission panel. A dead-letter queue sets bad messages aside so consumers keep moving. If the lag still climbs, the database drains too slowly.",
+  cd_orders:"Lunch rush in {t}", ev_n_lunch2:"Lunch orders are pouring in", ev_n_poison:"Malformed orders appeared in the queue",
+  L_payment_t:"Slow Payment Provider", L_payment_tag:"Checkout depends on a company you don't control.",
+  L_payment_story:"About one request in seven is a checkout, and every checkout calls an outside payment company. At 19:00 their API slows from 60 ms to a full second for almost a minute. It still answers, just slowly. While a web server waits on the payment call, that thread can do nothing else.",
+  L_payment_hint:"You cannot fix the provider. You can stop it from taking everything else down. It is slow, not dead: it still answers in about a second. A timeout or breaker cuts those checkouts off; a bulkhead (its own small pool of threads) keeps browsing safe and lets the checkouts that fit finish.",
+  ev_n_payslow:"The payment provider takes 1 s per call", ev_n_payok:"The payment provider recovered",
+  ev_pbrkOpen:"Payment breaker open: checkouts fail at once", ev_pbrkClose:"Payment breaker closed again",
+  pol_index:"Add search index", pold_index:"Builds the index online (CREATE INDEX CONCURRENTLY). Takes 20 s and costs 20% of the database while it builds.",
+  pol_nfix:"Fix N+1 query", pold_nfix:"Loads all items of a page in one query instead of one per item. Rolls out over 15 s.",
+  pol_slowlog:"Query statistics", pold_slowlog:"Slow query log plus per-query counts (like pg_stat_statements). Shows what the database spends its time on. Fixes nothing by itself.",
+  pol_dlq:"Dead-letter queue", pold_dlq:"Messages that fail 5 times are moved aside for a person to check, so consumers keep going.",
+  pol_bp:"Backpressure", pold_bp:"When the queue is full, new orders get \"try again later\" (HTTP 429) instead of hitting the database directly.",
+  pol_paytmo:"Payment timeout 0.3 s", pold_paytmo:"A server waits at most 0.3 s for the payment API, then gives up on that checkout.",
+  pol_bulkhead:"Bulkhead", pold_bulkhead:"Checkouts get their own pool: at most 40% of the server threads. The rest always serve browsing.",
+  c_noIndex:"Every search read the whole products table: there was no index.", t_noIndex:"Add the index before the sale. A bigger database only buys time.",
+  c_nPlus1:"The results page ran one query per item (N+1), doubling the database work.", t_nPlus1:"Ship the N+1 fix: one query loads the whole page.",
+  c_poison:"Malformed orders were retried forever and blocked the consumers.", t_poison:"Turn on the dead-letter queue so bad messages are set aside.",
+  c_lag:"Orders waited longer than the 20 s promise: the database drained the queue too slowly.", t_lag:"Give the database more room (upgrade it) so the consumers keep up.",
+  c_overflow:"The queue filled up and extra orders went straight to the database, which then fell over.", t_overflow:"Turn on backpressure: a full queue should say \"try later\" instead.",
+  c_payCut:"Your short timeout or breaker failed checkouts the provider would still have finished in about a second.", t_payCut:"Before cutting a dependency off, check whether it is slow or down. This one was only slow: a bulkhead alone keeps those checkouts.",
+  c_payDown:"Checkouts failed while the payment provider was slow.", t_payDown:"A bulkhead lets the checkouts that fit in its pool finish slowly. Real shops can also accept the order as \"payment pending\" and confirm it later.",
+  missExfil0:"Attackers read private data for {s} s. A breach that long fails the night, however well the site ran.", missExfil:"Stolen tokens worked for {s} s. ★★ needs them revoked within 8 s.", missBill:"★★ needs the money above {m} as well. You ended with {v}.", missLeak:"★★ needs the leak fixed. More servers only hid it.", by_exfil:"The site stayed up, but customer data leaked.", r_breach:"Data breach", r_late:"Orders late",
+  missLag0:"Orders waited far longer than the {s} s promise for over 30 s. Customers gave up on the shop.", missLag:"Orders waited longer than the {s} s promise for more than 5 s. That caps the result at ★.", by_lag0:"Nothing crashed, but orders sat in the queue for minutes.", by_lag:"Users were served, but the order promise was broken.",
+  c_payHold:"Web server threads sat waiting on the payment API, so browsing failed too.", t_payHold:"Give the slow dependency its own small pool (a bulkhead). A breaker or a short timeout also protects browsing, but fails every checkout.",
+  c_shed:"Backpressure turned some orders away while the queue was full.", t_shed:"That is better than crashing. To turn fewer away, drain the queue faster.",
+  mt_search1:"The database is busy, but the board can't say why. Turn on query statistics in Policies.",
+  mt_search2:"Add the index first (it needs 20 s before the sale), then fix the N+1 query.",
+  mt_orders1:"Order lag in the Mission panel is how long a new order waits in the queue. Keep it under 20 s.",
+  mt_orders2:"Some messages will never succeed. A dead-letter queue sets them aside so they stop blocking the rest.",
+  mt_payment1:"About one request in seven calls the payment provider. When it slows down, the waiting threads add up.",
+  mt_payment2:"Protect the rest of the site in Policies. A short timeout or a breaker saves browsing but fails every checkout while the provider is slow. A bulkhead saves browsing and still lets some checkouts finish.",
+  k_lag:"Order lag", k_pay:"Payment API", k_idx:"Search index", w_scan:"FULL SCAN", w_nplus:"N+1", w_idx:"INDEX {p}", w_lag:"LAG {s}s", w_dlq:"DLQ {n}", w_pay:"PAY {s}s", w_pbrk:"PAY BREAKER OPEN",
+  idx_none:"none", idx_build:"building {p}", idx_ok:"ready",
+  br_search:"Season 4: you are a real company now, with a catalogue of millions of products.",
+  br_orders:"Orders now flow through a queue to the warehouse team's service.",
+  br_payment:"Checkout depends on an outside payment company you don't control.",
+  ach_indexed:"Indexed", achd_indexed:"★★★ on Slow Search", ach_unjammed:"Unjammed", achd_unjammed:"★★★ on Order Queue Jam", ach_bulkhead:"Watertight", achd_bulkhead:"★★★ on Slow Payment Provider",
+  ss_s1:"Season 1 · Campus app", ssd_s1:"One school, one server, and you.",
+  ss_s2:"Season 2 · More schools", ssd_s2:"Other schools sign up. New features, new ways to break.",
+  ss_s3:"Season 3 · At scale", ssd_s3:"Data no longer fits in one place, and users are everywhere.",
+  ss_s4:"Season 4 · A real company", ssd_s4:"Teams, outside partners, bills and attackers.",
+  ss_free:"Free play", ssd_free:"No story, no limits.",
+  br_lunch:"Week 1. The campus app runs on one server, and today everybody wants the lunch menu.",
+  br_reg:"The school likes the app and moves course registration onto it.",
+  br_ticket:"A concert promoter heard about you and wants to sell tickets on your servers.",
+  br_viral:"A big account shares the app. Nobody planned for this.",
+  br_ddos:"Success brings attention, not all of it friendly.",
+  br_exam:"Other schools sign up, so grades day is now a national event for you.",
+  br_slowdb:"More features, more queries. One of them is slower than anyone noticed.",
+  br_deploy:"You hired your first teammate. They like to ship on Fridays.",
+  br_merch:"The festival shop now runs on your servers, payments included.",
+  br_shard:"One database is no longer enough for every school's records.",
+  br_stale:"Copies of the data are everywhere now, and keeping them in step becomes the job.",
+  br_zone:"You moved to a cloud region with several zones. Today one of them loses power.",
+  br_chat:"The app adds live streams with chat for school concerts.",
+  br_batch:"Partner shops abroad mean money is settled with the bank every night.",
+  br_global:"Season finale: the app launches worldwide.",
   L_chat_t:"Concert Live Chat", L_chat_tag:"26,000 fans keep a chat open during the stream.",
   L_chat_story:"At 20:00 the band goes live and 26,000 fans open the chat. Every viewer keeps a WebSocket connection open on one of your web servers, and every message must reach every viewer. One server cannot hold that many connections, but servers that cannot talk to each other split the chat into separate rooms.",
   L_chat_hint:"Count connections, not only requests: a Medium server holds 8,000 open chats. With more than one server you need a Pub/Sub broker, or each message only reaches viewers on its own server.",
@@ -1839,7 +2252,7 @@ en: {
   shiftOk:'Shift {n} survived', runOver:'The run ended at shift {n}', ocRecord:'Best ever: shift {n}', nextShift:'Next shift', newRun:'New run',
   pickPerk:'Pick one perk for shift {n}', pickTitle:'Between shifts', perkGot:'Perk: {p}', freePolicy:'Free policy: {p}',
   pk_cash:'Budget boost', pkd_cash:'+$700 right now.', pk_thrift:'Reserved pricing', pkd_thrift:'Upkeep −20% for the rest of the run. Clouds give a discount when you commit to machines in advance.',
-  pk_premium:'Paid plan', pkd_premium:'Every user served earns 15% more.', pk_server:'Spare server', pkd_server:'A free Medium web server (or a free upgrade if every slot is full).',
+  pk_premium:'Paid plan', pkd_premium:'Every user served earns 15% more.', pk_tune:'Kernel tuning', pkd_tune:'Every web server handles 15% more requests (stacks).', pk_dbtune:'Query tuning', pkd_dbtune:'The databases handle 20% more work (stacks).', pk_server:'Spare server', pkd_server:'A free Medium web server (or a free upgrade if every slot is full).',
   pk_policy:'Platform team', pkd_policy:'One policy you do not have yet, free.', pk_cache:'Bigger cache', pkd_cache:'Your cache grows one size (or you get a free Medium cache).',
   challenges:'Challenges', chIntro:'Same incident, harder rule. Reach ★★ to clear it.', chLocked:'Clear this incident (★) to unlock its challenges.',
   ch_budget:'Half budget', chd_budget:'You start with 50% of the money.', ch_crowd:'Big crowd', chd_crowd:'30% more traffic (and bots).', ch_nocache:'No cache', chd_nocache:'The cache cannot be built.',
@@ -1863,7 +2276,7 @@ en: {
   cd_menu:'Menu posts in {t}', cd_open:'Registration opens in {t}', cd_sale:'Tickets go on sale in {t}', cd_attack:'Attack expected in {t}',
   newTitle:'New in this incident', sound:'Sound on or off', s_err:'err', retrySame:'Try again (same build)', freshStart:'Start fresh',
   co_peak:'Expected peak ~{p} req/s. Your servers that get traffic can take {c} req/s in total.', co_bots:' Plus ~{b} req/s of bots.',
-  co_hot:'{c} is at {u}% load. Add capacity or take load off it.', co_down:'{c} is down. Its traffic is failing or moving to other boxes.',
+  co_hot:'{c} is at {u}% load. Add capacity or take load off it.', co_down:'{c} is down. Its traffic is failing or moving to other boxes.', co_blind:'You can\'t see inside the system yet. Users say the site is slow and keeps failing.',
   co_ok:'Every box is under 90% load. Keep an eye on the charts.', co_unknown:'Nobody knows the peak. Watch for waves and react fast.',
   miss0:'★ needed {a} of users served. You served {v}.', miss1:'★★ needed {b} of users served. You served {v}.', miss2:'★★★ needed {m} left at the end. You finished with {v}.',
   t_clean3:'Nothing to fix. On to the next incident.',
@@ -1892,7 +2305,7 @@ en: {
   size0:'Small', size1:'Medium', size2:'Large',
   u_req:'req/s', u_units:'units/s', u_w:'writes/s',
   upgrades:'Policies', backoff:'Retry backoff', backoffDesc:'Failed users wait longer and longer between retries, with a little randomness, instead of hammering refresh.', backoffBuy:'Turn on · {p}', backoffOn:'On', backoffOff:'Off',
-  sandboxCtl:'Traffic controls', sbRps:'Traffic', sbWrite:'Writes', sbBot:'Bots', sbLock:'Hot-row locks (everyone writes the same rows)', sbSpike:'Spike ×5 for 10 s', sbChaos:'Kill a random server', sbFlush:'Restart the cache',
+  lbTitle:'Today\'s leaderboard', lbLoading:'Loading…', lbEmpty:'No scores yet today.', lbOff:'The leaderboard is unreachable right now.', lbName:'Your name on the board', lbSend:'Post my score', lbSent:'Score posted', lbNeedName:'Type a name first.', lbFail:'Not posted. That name may already be on today\'s board.', rpWatch:'Watch replay', rpOn:'Replay: your run again at 4×. Your moves happen at the same moments.', rpLocked:'This is a replay. Restart to play.', sbShare:'Copy share link', sbCopied:'Link copied:', sbCopyHint:'Copy this link:', sbLoaded:'Shared sandbox loaded', sandboxCtl:'Traffic controls', sbRps:'Traffic', sbWrite:'Writes', sbBot:'Bots', sbLock:'Hot-row locks (everyone writes the same rows)', sbSpike:'Spike ×5 for 10 s', sbChaos:'Kill a random server', sbFlush:'Restart the cache',
   chTraffic:'Traffic', chLatency:'Latency', chErrors:'Errors', chMoney:'Money',
   lg_in:'incoming', lg_ok:'served', lg_fail:'failed', lg_bot:'bots', lg_sla:'1 s limit', lg_err:'failed', lg_retry:'retries', lg_money:'balance', lg_goal:'★★★ goal',
   ev_crash:'{c} crashed', ev_overload:'{c} is overloaded', ev_recover:'{c} is back up', ev_retry:'Retry storm: failed users are hammering refresh',
@@ -1930,7 +2343,7 @@ en: {
   L_ddos_hint:'Bots ignore your cache. A rate limiter blocks most of them at the edge, but it needs to be big enough to inspect the whole flood.',
   L_sandbox_t:'Sandbox', L_sandbox_tag:'Unlimited money. Make your own traffic. Break things.',
   L_sandbox_story:'', L_sandbox_hint:'Try a spike with no cache, then add one. Or kill servers one by one and watch the rest cope.',
-  c_clean:'Almost nothing failed. The system had room to spare.', t_clean:'For ★★★, check whether every box earned its upkeep.',
+  c_clean:'Almost nothing failed.', t_clean:'For ★★★, check whether every box earned its upkeep.',
   c_bankrupt:'You ran out of money before the incident ended.', t_bankrupt:'Everything costs money every second. Build what the spike needs, and remove extras once it passes.',
   c_servers:'The web servers ran out of capacity, and requests timed out in their queues.', t_servers:'Add or upgrade servers before the spike. New servers need a few seconds to boot.',
   c_noLB:'Only one server took traffic. Without a load balancer, the others sat idle.', t_noLB:'Build a load balancer so traffic is spread across every server.',
@@ -1951,6 +2364,9 @@ en: {
   pold_autoscale:"Adds a server when the fleet stays above 75% load and removes one when it is quiet. New servers copy the size of your biggest server, are rented on demand (+60% upkeep) and need a few seconds to boot. Needs a load balancer.",
   pold_canary:"Ship the new version to one server first. If its errors jump, it rolls back on its own before everyone gets it.",
   pold_degrade:"Switch off extras (recommendations, view counters) to cut server work and main-database read work by 30% (writes cost the same). Users still get the core page, but you earn 15% less per request.",
+  polTurnOn:"Turn on", polTurnOff:"Turn off", polLocked:"Locked once the day has started.", spotNote:"Spot server: half price, but the provider can take it back with two minutes' warning.", resNote:"Reserved: you committed to this server in advance, so its upkeep is 55%.",
+  goalLag:"Orders more than {s} s late cap the result at ★", goalBill:"★★ also needs more than {m} left", goalExfil:"Stolen tokens must stop working within 8 s for ★★", goalLeak:"★★ and ★★★ also need the memory leak fixed",
+  ev_spotWarn:"Spot notice: the provider will take back the spot servers soon", c_oomLate:"The leak crashed servers before the fix was live. Once it shipped, they stayed up.", t_oomLate:"Ship the fix sooner: turn on logs as soon as servers start crashing, read the cause, then fix it.",
   degTurnOn:"Turn on (lite mode)", degTurnOff:"Turn off (full features)", canaryLate:"Too late to switch: the deploy has started.",
   rollback:"Roll back now", rbRunning:"Rolling back… {s} s", rbDoneTxt:"Rolled back to the old version.", rbHint:"The new version is failing requests on the servers tagged BUG.",
   brk_closed:"Closed", brk_open:"Open", brk_half:"Testing",
@@ -2099,6 +2515,142 @@ ko: {
   zoneNoPower:"존 A에 전원이 없습니다. 복구될 때까지 기다리세요.",
   co_shard:"최고 {p}건/초, 대부분 쓰기입니다. DB 한 대로는 다 받을 수 없습니다.",
   co_zone:"최고 {p}건/초. 존 B 서버만으로 {c}건/초를 받을 수 있습니다.",
+  L_micro_t:"마이크로서비스", L_micro_tag:"서비스 하나가 느리면 모든 페이지가 기다립니다.",
+  L_micro_story:"앱이 이제 여러 서비스로 나뉘었습니다. 상품 페이지는 재고, 리뷰, 추천 세 서비스를 차례로 호출합니다. 14시부터 그중 하나가 점점 느려져서, 결국 호출마다 1초 넘게 걸립니다. 웹 서버는 기다리는 동안 페이지마다 스레드를 잡고 있어서, 서비스 하나가 느려지면 사이트 전체가 멈출 수 있습니다.",
+  L_micro_hint:"움직이기 전에 어느 서비스가 느린지 먼저 찾으세요. 분산 추적이 호출마다 걸린 시간을 보여 줍니다. 그다음 그 호출에만 대체 경로를 두면, 페이지는 그 부분 없이 그려집니다.",
+  ev_n_svcslow:"페이지가 느려졌습니다. 뒤쪽 어딘가가 발목을 잡고 있습니다",
+  L_migrate_t:"새벽 마이그레이션", L_migrate_tag:"사이트를 내리지 않고 스키마를 바꾸고 배포합니다.",
+  L_migrate_story:"02:00:30에 DB 스키마가 바뀝니다. 가장 바쁜 테이블의 가격 컬럼이 정수에서 소수로 바뀝니다. 02:01:00에는 소수를 읽는 새 버전이 배포됩니다. 새 버전의 새 기능에 버그가 있어서, 그 기능을 쓰는 요청의 절반쯤이 실패합니다.",
+  L_migrate_hint:"평범한 ALTER TABLE은 도는 동안 테이블을 잠급니다. 확장/축소 마이그레이션은 옛 컬럼 옆에 새 컬럼을 잠금 없이 더해서 옛 코드가 계속 돌아가게 합니다. 그 위에서 기능 플래그나 블루-그린이 잘못된 배포를 몇 초 만에 되돌립니다.",
+  ev_migStart:"스키마 마이그레이션 시작", ev_release:"새 버전이 모두에게 배포됐습니다", ev_relFlag:"새 버전 배포, 새 기능은 사용자 5%에게만 켜짐", ev_relBG:"새 버전이 그린 서버 묶음에 배포됐습니다",
+  ev_flagOff:"오류 알림: 기능 플래그를 껐습니다", ev_bgBack:"오류 알림: 트래픽을 블루 서버 묶음으로 되돌렸습니다", ev_bgStuck:"되돌리기 실패: 옛 코드가 새 스키마를 읽지 못합니다",
+  ev_fixForward:"긴급 수정을 배포했습니다. 픽스 포워드입니다",
+  L_bill_t:"클라우드 요금", L_bill_tag:"사이트는 버팁니다. 문제는 비용입니다.",
+  L_bill_story:"평범하게 바쁜 하루입니다. 오토스케일링이 이미 켜져 있어서 사이트는 버틸 겁니다. 하지만 필요할 때 빌리는 서버는 직접 가진 서버보다 60% 비싸고, 재무팀은 요금을 줄이라고 합니다. 9시 2분 조금 전에 스크레이퍼가 사이트를 두드리기 시작합니다.",
+  L_bill_hint:"늘 필요한 서버는 예약하고(선불, 더 쌈), 피크에는 스팟 서버를 쓰고(쌈, 클라우드가 회수할 수 있음), 오토스케일링이 늘어날 수 있는 한도를 정하세요. 스크레이퍼는 손님이 아닙니다. 서버를 빌려 받아 주지 말고 레이트 리미터로 막으세요.",
+  ev_n_busy:"오전 피크가 왔습니다", ev_spotReclaim:"클라우드가 스팟 서버를 회수했습니다", ev_n_scraper:"스크레이퍼가 사이트를 두드립니다",
+  L_observe_t:"깜깜이 운영", L_observe_tag:"무언가 잘못됐는데 보이지 않습니다.",
+  L_observe_story:"한 시간 전에 새 버전이 나갔습니다. 대시보드도, 알림도, 로그도 없고, 사용자 불만만 들어옵니다. 새 버전은 메모리가 샙니다. 서버마다 메모리가 천천히 차서 쓰러지고, 다시 켜진 뒤 또 새기 시작합니다.",
+  L_observe_hint:"먼저 눈을 다세요. 지표는 상자마다 부하를 보여 주고, 알림은 무언가 쓰러지면 알려 주고, 로그는 이유를 보여 줍니다. 로그가 메모리 누수를 가리키면 수정을 배포하세요.",
+  ev_leakfixStart:"메모리 누수 수정 배포 중", ev_leakfixDone:"누수 수정 적용: 메모리가 안정됐습니다",
+  L_security_t:"로그인 공격", L_security_tag:"훔친 비밀번호를 시도하더니, 세션까지 훔칩니다.",
+  L_security_story:"22:00:25에 공격자들이 다른 사이트에서 유출된 아이디와 비밀번호 쌍을 시도하기 시작합니다. 이것을 크리덴셜 스터핑이라고 합니다. 시도마다 서버가 느린 비밀번호 해시를 돌립니다. 22:01:00에는 로깅 버그가 발견됩니다. 세션 토큰이 로그 파일에 찍혔고, 그 파일이 유출됐고, 누군가 그 토큰을 쓰고 있습니다.",
+  L_security_hint:"IP 제한만으로는 못 막습니다. 공격은 수천 개 주소에서 오고, 계정마다 한두 번만 시도합니다. 로그인 봇 방어를 켜세요. 토큰이 유출되면 바로 폐기하세요. 얼마나 어려운지는 세션이냐 JWT냐에 달려 있습니다.",
+  ev_n_stuff:"로그인 시도가 폭증합니다", ev_tokenLeak:"유출된 세션 토큰이 쓰이고 있습니다", ev_rotateKey:"서명 키 교체: 모든 사용자가 다시 로그인해야 합니다", ev_revokeDone:"도난당한 세션을 지웠습니다",
+  pol_gateway:"API 게이트웨이", pold_gateway:"입구를 하나로 모아 로그인을 한 번만 확인하고, 앱이 여러 번 부르던 데이터를 한 번에 가져옵니다.",
+  pol_tracing:"분산 추적", pold_tracing:"요청마다 내부 호출이 얼마나 걸렸는지 기록합니다. 그 자체로 고치는 것은 없습니다.",
+  pol_fb_inv:"대체 경로: 재고", pold_fb_inv:"재고 호출이 50ms를 넘으면 재고 표시 없이 페이지를 보여 줍니다.",
+  pol_fb_rev:"대체 경로: 리뷰", pold_fb_rev:"리뷰 호출이 50ms를 넘으면 리뷰 없이 페이지를 보여 줍니다.",
+  pol_fb_rec:"대체 경로: 추천", pold_fb_rec:"추천 호출이 50ms를 넘으면 추천 없이 페이지를 보여 줍니다.",
+  pol_expand:"확장/축소 마이그레이션", pold_expand:"옛 컬럼 옆에 소수 컬럼을 잠금 없이 더하고, 양쪽에 쓰고, 데이터는 뒤에서 옮기고, 옛 컬럼은 나중에 지웁니다. 그동안 옛 코드와 새 코드가 모두 돌아갑니다.",
+  pol_bluegreen:"블루-그린 배포", pold_bluegreen:"새 버전을 두 번째 서버 묶음에 띄우고 트래픽을 옮깁니다. 오류가 뛰면 트래픽을 되돌립니다.",
+  pol_flag:"기능 플래그", pold_flag:"새 기능을 꺼진 채로 배포하고, 일부 사용자에게만 켭니다. 처음엔 5%입니다. 오류가 뛰면 끕니다.",
+  pol_reserved:"서버 예약", pold_reserved:"가진 서버를 선불로 예약하면 유지비가 거의 절반으로 줄어듭니다. 정확히는 55%입니다. 하루가 시작되기 전에만 됩니다.",
+  pol_spot:"스팟 서버", pold_spot:"오토스케일링 서버를 남는 자원에서 절반 값에 빌립니다. 클라우드가 회수할 수 있습니다.",
+  pol_asmax:"오토스케일 한도", pold_asmax:"부하와 상관없이 오토스케일링은 서버를 최대 2대까지만 늘립니다.",
+  pol_metrics:"지표", pold_metrics:"대시보드: 상자마다 부하와 차트를 보여 줍니다.",
+  pol_alerts:"알림", pold_alerts:"무언가 쓰러지거나 돌아오면 호출기 메시지를 보냅니다.",
+  pol_logs:"로그", pold_logs:"중앙 로그: 서버가 왜 쓰러졌는지 보여 줍니다.",
+  pol_leakfix:"누수 수정 배포", pold_leakfix:"메모리 누수를 고쳐 배포합니다(15초). 버그를 찾으려면 로그가 필요합니다.",
+  pol_loginrl:"로그인 봇 방어", pold_loginrl:"기기와 행동 신호로 자동 로그인을 가려내 의심스러우면 CAPTCHA를 묻고, 유출된 적 있는 비밀번호는 거부합니다. 어느 주소에서 오든 스터핑 대부분을 막습니다.",
+  pol_jwt:"세션 대신 JWT", pold_jwt:"서명된 토큰입니다. 요청마다 DB를 찾지 않지만, 토큰 하나만 따로 취소할 수 없습니다. 하루가 시작되기 전에 고르세요.",
+  pol_revoke:"도난 토큰 폐기", pold_revoke:"세션이면 도난당한 것만 지웁니다. JWT면 서명 키를 바꿔야 해서 모두가 로그아웃됩니다.",
+  c_chainHold:"모든 페이지가 느린 서비스 하나를 기다려서, 웹 서버의 스레드가 바닥났습니다.", t_chainHold:"느린 호출에 대체 경로를 두세요. 페이지는 그 부분 없이도 그릴 수 있습니다.",
+  c_chainBlind:"페이지가 느린 내부 서비스에 막혔는데, 어느 것인지 보이지 않았습니다.", t_chainBlind:"분산 추적을 켜서 느린 호출을 찾고, 그 호출에 대체 경로를 두세요.",
+  c_migLock:"스키마 변경이 가장 바쁜 테이블을 잠가서, 그 테이블의 쿼리가 타임아웃 났습니다.", t_migLock:"확장/축소 마이그레이션을 쓰세요. 잠금이 없고, 옛 코드도 계속 돌아갑니다.",
+  c_relBug:"새 버전이 되돌려지기 전까지 요청을 실패시켰습니다.", t_relBug:"기능 플래그나 블루-그린 배포를 쓰면 몇 초 만에 되돌릴 수 있습니다.",
+  c_relStuck:"잘못된 배포를 되돌릴 수 없었습니다. 옛 코드가 새 스키마를 읽지 못했습니다.", t_relStuck:"확장/축소 마이그레이션은 두 버전 모두 스키마를 읽게 해서, 언제든 되돌릴 수 있게 합니다.",
+  c_oom:"서버가 계속 메모리가 바닥나 쓰러졌습니다. 새 버전에 누수가 있습니다.", t_oom:"누수 수정을 배포하세요. 서버를 늘리거나 재시작하면 가려질 뿐입니다.",
+  c_oomBlind:"서버가 계속 쓰러졌는데, 이유가 보이지 않았습니다.", t_oomBlind:"로그를 켜세요. OutOfMemoryError가 보이고, 거기서 누수 수정으로 이어집니다.",
+  c_stuffing:"크리덴셜 스터핑이 서버를 다 썼습니다. 시도마다 느린 비밀번호 해시가 돕니다.", t_stuffing:"로그인 봇 방어를 켜세요. IP 리미터는 여러 주소에 흩어진 공격을, 계정별 제한은 계정마다 한 번씩만 시도하는 공격을 놓칩니다.",
+  c_relogin:"키를 바꾼 뒤 모든 사용자가 한꺼번에 다시 로그인했고, 해시 계산이 서버를 덮쳤습니다.", t_relogin:"세션이면 도난당한 토큰만 지울 수 있습니다. JWT는 그 대신 DB 조회를 줄입니다.",
+  c_exfil:"공격자가 도난 토큰으로 {s}초 동안 개인 정보를 읽었습니다.", t_exfil:"유출을 알게 되면 바로 토큰을 폐기하세요. 1초가 아깝습니다.",
+  c_bill:"사이트는 버텼지만 요금이 너무 많이 나왔습니다.", t_bill:"기본 서버는 예약하고, 피크에는 스팟 서버를 쓰고, 오토스케일링에 한도를 두세요.",
+  mt_micro1:"페이지가 느린데, 어느 서비스 탓일까요? 정책에서 분산 추적을 켜세요.",
+  mt_micro2:"추적을 켜면 호출마다 걸린 시간이 화면에 나옵니다. 하나가 느려지기 시작하면, 서버 스레드가 바닥나기 전에 그 호출에만 대체 경로를 두세요.",
+  mt_migrate1:"마이그레이션은 02:00:30에 돕니다. 평범한 ALTER TABLE은 테이블을 잠급니다. 먼저 확장/축소를 고르세요.",
+  mt_migrate2:"02:01:00 배포에는 버그가 있습니다. 기능 플래그는 보는 사람을 줄이고, 블루-그린은 되돌릴 수 있습니다.",
+  mt_bill1:"오토스케일링이 켜져 있어서 사이트는 버팁니다. 대신 임무 패널의 유지비를 보세요.",
+  mt_bill2:"시작 전에 기본 서버를 예약하고, 늘어나는 서버는 스팟으로 쓰세요.", mt_bill3:"나중에 스크레이퍼가 옵니다. 오토스케일링은 그것을 위해서도 서버를 빌립니다. 레이트 리미터는 그것을 돌려보내고, 오토스케일 한도는 요금이 끝없이 늘지 않게 막습니다.",
+  mt_observe1:"아직 부하도 오류도 보이지 않습니다. 정책에서 지표, 알림, 로그를 사세요.",
+  mt_observe2:"서버가 쓰러지면 로그가 이유를 알려 줍니다. 그다음 누수 수정을 배포하세요.",
+  mt_security1:"로그인 시도 한 번이 보통 요청 6건만큼 CPU를 씁니다. 로그인 봇 방어는 해시 전에 대부분을 걸러냅니다.",
+  mt_security2:"세션이냐 JWT냐는 시작 전에 고르세요. 토큰이 유출되면 바로 폐기를 누르세요.",
+  k_svc:"가장 느린 서비스", k_mig:"마이그레이션", k_spend:"유지비", k_exfil:"정보 유출",
+  svc_inv:"재고", svc_rev:"리뷰", svc_rec:"추천", svc_hidden:"모름(추적 없음)",
+  mig_wait:"02:00:30 예정", mig_lock:"잠김", mig_bf:"데이터 복사 중", mig_done:"완료",
+  w_svc:"{n} {s}초", w_lock:"테이블 잠김", w_oom:"메모리 부족", w_leak:"토큰 유출 중", w_blind:"지표 없음", w_spot:"스팟",
+  rbSchema:"되돌릴 수 없습니다. 옛 코드가 새 스키마를 읽지 못합니다.", blindChart:"지표 없음", exfil_none:"없음", exfil_s:"{s}초",
+  br_micro:"이제 상품 페이지는 여러 팀이 맡은 서비스들로 만들어집니다.",
+  br_migrate:"가장 바쁜 테이블의 가격 컬럼을 소수로 바꿔야 합니다.",
+  br_bill:"재무팀이 클라우드 요금을 들여다보고 있습니다.",
+  br_observe:"사용자 불만이 들어오는데, 아직 대시보드가 없습니다.",
+  br_security:"시즌 피날레: 사이트가 공격자를 끌어들일 만큼 커졌습니다.",
+  ach_tracer:"추적자", achd_tracer:"마이크로서비스 ★★★", ach_nolock:"무중단", achd_nolock:"새벽 마이그레이션 ★★★", ach_cfo:"비용 절감", achd_cfo:"클라우드 요금 ★★★", ach_eyes:"눈을 뜨다", achd_eyes:"깜깜이 운영 ★★★", ach_guard:"문지기", achd_guard:"로그인 공격 ★★★",
+  L_search_t:"느린 검색", L_search_tag:"저녁 세일이 인덱스 없는 검색과 만납니다.",
+  L_search_story:"21시에 저녁 세일이 시작되고, 쇼핑객들이 상품 수백만 개의 목록을 검색합니다. 상품 테이블의 검색 컬럼에 인덱스가 없어서, 검색할 때마다 테이블 전체를 읽습니다. 이것을 풀 테이블 스캔이라고 합니다. 결과 페이지에는 N+1 버그도 있습니다. 목록을 한 번 조회한 뒤, 항목마다 쿼리를 한 번씩 더 보냅니다.",
+  L_search_hint:"DB를 키우면 문제가 가려질 뿐입니다. 쿼리 통계를 켜서 DB가 무엇을 하는지 보고, 인덱스를 추가하세요. 온라인으로 만드는 데 20초가 걸립니다. 그다음 N+1 수정을 배포하세요.",
+  cd_search:"세일 시작까지 {t}", ev_n_sale2:"저녁 세일이 시작됐습니다",
+  ev_idxStart:"인덱스 생성 시작(온라인, 약 20초)", ev_idxDone:"인덱스 완성: 검색이 더 이상 테이블 전체를 읽지 않습니다", ev_nfixStart:"N+1 수정 배포 중", ev_nfixDone:"N+1 수정 적용: 페이지당 쿼리 한 번",
+  L_orders_t:"주문 큐 정체", L_orders_tag:"점심 주문이 망가진 메시지 몇 개 뒤에 쌓입니다.",
+  L_orders_story:"점심 주문은 메시지 큐에 들어가고, 주문 서비스가 DB에 기록합니다. 고객에게는 20초 안에 주문이 확정된다고 약속했습니다. 12:00:10부터 형식이 잘못된 주문이 몇 개 섞여 들어옵니다. 이 메시지는 매번 실패하고, 컨슈머는 계속 다시 시도합니다.",
+  L_orders_hint:"임무 패널의 주문 지연을 보세요. 데드 레터 큐는 나쁜 메시지를 따로 빼서 컨슈머가 멈추지 않게 합니다. 그래도 지연이 늘면 DB가 큐를 너무 느리게 비우는 것입니다.",
+  cd_orders:"점심 러시까지 {t}", ev_n_lunch2:"점심 주문이 몰려듭니다", ev_n_poison:"큐에 형식이 잘못된 주문이 나타났습니다",
+  L_payment_t:"느려진 결제사", L_payment_tag:"결제는 당신이 통제할 수 없는 회사에 달려 있습니다.",
+  L_payment_story:"요청 일곱 건 중 한 건쯤이 결제이고, 결제마다 외부 결제사를 호출합니다. 19시에 결제사 API가 60ms에서 1초로 느려지고, 1분 가까이 그대로입니다. 응답은 오지만 느립니다. 웹 서버가 결제 응답을 기다리는 동안 그 스레드는 다른 일을 하지 못합니다.",
+  L_payment_hint:"결제사를 고칠 수는 없습니다. 대신 결제사 때문에 나머지까지 무너지지 않게 할 수 있습니다. 결제사는 죽은 게 아니라 느릴 뿐이고, 1초쯤이면 답합니다. 타임아웃이나 브레이커는 그 결제를 끊어 버리고, 전용 스레드 풀인 벌크헤드는 상품 보기를 지키면서 풀에 들어간 결제를 끝냅니다.",
+  ev_n_payslow:"결제사가 호출마다 1초씩 걸립니다", ev_n_payok:"결제사가 회복됐습니다",
+  ev_pbrkOpen:"결제 브레이커 열림: 결제가 바로 실패합니다", ev_pbrkClose:"결제 브레이커가 다시 닫혔습니다",
+  pol_index:"검색 인덱스 추가", pold_index:"인덱스를 온라인으로 만듭니다(CREATE INDEX CONCURRENTLY). 20초가 걸리고, 그동안 DB 성능의 20%를 씁니다.",
+  pol_nfix:"N+1 쿼리 수정", pold_nfix:"항목마다 한 번씩 조회하던 것을 페이지당 한 번으로 바꿉니다. 15초에 걸쳐 배포됩니다.",
+  pol_slowlog:"쿼리 통계", pold_slowlog:"슬로 쿼리 로그와 쿼리별 호출 횟수입니다. pg_stat_statements 같은 것입니다. DB가 어디에 시간을 쓰는지 보여 주지만, 그 자체로 고치는 것은 없습니다.",
+  pol_dlq:"데드 레터 큐", pold_dlq:"다섯 번 실패한 메시지는 사람이 확인하도록 따로 빼 둡니다. 컨슈머는 계속 일합니다.",
+  pol_bp:"백프레셔", pold_bp:"큐가 가득 차면 새 주문에 HTTP 429, 곧 \"잠시 후 다시\"라고 답합니다. DB로 바로 보내지 않습니다.",
+  pol_paytmo:"결제 타임아웃 0.3초", pold_paytmo:"서버는 결제 API를 최대 0.3초만 기다리고, 그 결제는 포기합니다.",
+  pol_bulkhead:"벌크헤드", pold_bulkhead:"결제는 전용 풀을 씁니다. 서버 스레드를 최대 40% 쓰고, 나머지는 항상 상품 보기에 씁니다.",
+  c_noIndex:"검색할 때마다 상품 테이블 전체를 읽었습니다. 인덱스가 없었습니다.", t_noIndex:"세일 전에 인덱스를 추가하세요. DB를 키우는 것은 시간만 벌어 줍니다.",
+  c_nPlus1:"결과 페이지가 항목마다 쿼리를 한 번씩 보내서(N+1) DB 일이 두 배가 됐습니다.", t_nPlus1:"N+1 수정을 배포하세요. 쿼리 한 번으로 페이지 전체를 불러옵니다.",
+  c_poison:"형식이 잘못된 주문이 끝없이 재시도되며 컨슈머를 막았습니다.", t_poison:"데드 레터 큐를 켜서 나쁜 메시지를 따로 빼 두세요.",
+  c_lag:"주문이 약속한 20초보다 오래 기다렸습니다. DB가 큐를 너무 느리게 비웠습니다.", t_lag:"DB에 여유를 주세요(업그레이드). 그래야 컨슈머가 따라갑니다.",
+  c_overflow:"큐가 가득 차서 남는 주문이 DB로 바로 갔고, DB가 쓰러졌습니다.", t_overflow:"백프레셔를 켜세요. 큐가 가득 차면 \"잠시 후 다시\"라고 답해야 합니다.",
+  c_payCut:"짧은 타임아웃이나 브레이커가, 결제사가 1초쯤이면 끝냈을 결제까지 실패시켰습니다.", t_payCut:"의존성을 끊기 전에 느린 건지 죽은 건지 확인하세요. 이번 결제사는 느리기만 했습니다. 벌크헤드만 두면 그 결제도 지킵니다.",
+  c_payDown:"결제사가 느린 동안 결제가 실패했습니다.", t_payDown:"벌크헤드가 있으면 풀에 들어간 결제는 느리게라도 끝납니다. 실제 쇼핑몰은 주문을 \"결제 대기\" 상태로 받고 나중에 확정하기도 합니다.",
+  missExfil0:"공격자가 {s}초 동안 개인 정보를 읽었습니다. 이렇게 오래 유출되면 사이트가 잘 돌아갔어도 실패입니다.", missExfil:"도난 토큰이 {s}초 동안 통했습니다. ★★는 8초 안에 폐기해야 합니다.", missBill:"★★는 자금이 {m}보다 많아야 합니다. 결과는 {v}입니다.", missLeak:"★★ 이상은 누수를 고쳐야 합니다. 서버를 늘리면 가려질 뿐입니다.", by_exfil:"사이트는 버텼지만 고객 정보가 새어 나갔습니다.", r_breach:"정보 유출", r_late:"주문 지연",
+  missLag0:"주문이 약속한 {s}초보다 훨씬 오래, 30초 넘게 기다렸습니다. 고객들이 가게를 떠났습니다.", missLag:"주문이 약속한 {s}초보다 오래 기다린 시간이 5초를 넘었습니다. 그래서 결과는 ★까지입니다.", by_lag0:"쓰러진 것은 없지만, 주문이 몇 분씩 큐에 머물렀습니다.", by_lag:"사용자는 응답을 받았지만, 주문 약속은 지키지 못했습니다.",
+  c_payHold:"웹 서버 스레드가 결제 API를 기다리느라 묶여서, 상품 보기까지 실패했습니다.", t_payHold:"느린 의존성에 작은 전용 풀(벌크헤드)을 주세요. 브레이커나 짧은 타임아웃도 상품 보기는 지키지만, 결제는 모두 실패합니다.",
+  c_shed:"큐가 가득 찬 동안 백프레셔가 일부 주문을 돌려보냈습니다.", t_shed:"쓰러지는 것보다는 낫습니다. 덜 돌려보내려면 큐를 더 빨리 비우세요.",
+  mt_search1:"DB가 바쁘지만 화면만으로는 이유를 알 수 없습니다. 정책에서 쿼리 통계를 켜세요.",
+  mt_search2:"먼저 인덱스를 추가하세요(세일 전에 20초가 필요합니다). 그다음 N+1 쿼리를 고치세요.",
+  mt_orders1:"임무 패널의 주문 지연은 새 주문이 큐에서 기다리는 시간입니다. 20초 아래로 유지하세요.",
+  mt_orders2:"어떤 메시지는 절대 성공하지 못합니다. 데드 레터 큐가 그 메시지를 따로 빼서 나머지를 막지 않게 합니다.",
+  mt_payment1:"요청 일곱 건 중 한 건쯤이 결제사를 호출합니다. 결제사가 느려지면 기다리는 스레드가 쌓입니다.",
+  mt_payment2:"정책에서 나머지 사이트를 지키세요. 짧은 타임아웃이나 브레이커는 상품 보기를 지키지만, 결제사가 느린 동안 결제를 모두 실패시킵니다. 벌크헤드는 상품 보기를 지키면서 결제 일부도 끝냅니다.",
+  k_lag:"주문 지연", k_pay:"결제 API", k_idx:"검색 인덱스", w_scan:"풀 스캔", w_nplus:"N+1", w_idx:"인덱스 {p}", w_lag:"지연 {s}초", w_dlq:"DLQ {n}", w_pay:"결제 {s}초", w_pbrk:"결제 브레이커 열림",
+  idx_none:"없음", idx_build:"생성 중 {p}", idx_ok:"완성",
+  br_search:"시즌 4: 이제 상품 수백만 개를 파는 진짜 회사입니다.",
+  br_orders:"이제 주문은 큐를 거쳐 물류팀 서비스로 갑니다.",
+  br_payment:"결제는 당신이 통제할 수 없는 외부 결제사에 달려 있습니다.",
+  ach_indexed:"인덱스 장인", achd_indexed:"느린 검색 ★★★", ach_unjammed:"정체 해소", achd_unjammed:"주문 큐 정체 ★★★", ach_bulkhead:"방수 격벽", achd_bulkhead:"느려진 결제사 ★★★",
+  ss_s1:"시즌 1 · 학교 앱", ssd_s1:"학교 하나, 서버 한 대, 그리고 당신.",
+  ss_s2:"시즌 2 · 늘어나는 학교들", ssd_s2:"다른 학교들도 들어옵니다. 기능이 늘면 망가지는 방법도 늘어납니다.",
+  ss_s3:"시즌 3 · 큰 규모", ssd_s3:"데이터는 한곳에 다 들어가지 않고, 사용자는 어디에나 있습니다.",
+  ss_s4:"시즌 4 · 진짜 회사", ssd_s4:"팀, 외부 협력사, 요금 청구서, 그리고 공격자.",
+  ss_free:"자유 모드", ssd_free:"이야기도 제한도 없습니다.",
+  br_lunch:"첫 주입니다. 학교 앱은 서버 한 대로 돌아가고, 오늘은 모두가 급식 메뉴를 보려 합니다.",
+  br_reg:"학교가 앱을 마음에 들어 해서 수강신청을 앱으로 옮겼습니다.",
+  br_ticket:"소문을 들은 공연 기획사가 당신의 서버로 티켓을 팔고 싶어 합니다.",
+  br_viral:"큰 계정이 앱을 공유했습니다. 아무도 예상하지 못했습니다.",
+  br_ddos:"잘되면 관심이 몰립니다. 좋은 관심만 오지는 않습니다.",
+  br_exam:"다른 학교들도 가입해서, 성적 발표날은 이제 전국 행사가 됐습니다.",
+  br_slowdb:"기능이 늘면 쿼리도 늘어납니다. 그중 하나가 아무도 모르게 느립니다.",
+  br_deploy:"첫 팀원을 뽑았습니다. 그 팀원은 금요일에 배포하는 걸 좋아합니다.",
+  br_merch:"축제 굿즈 가게가 이제 당신의 서버에서 돌아갑니다. 결제까지요.",
+  br_shard:"DB 하나로는 모든 학교의 기록을 더 이상 감당할 수 없습니다.",
+  br_stale:"데이터 사본이 여기저기 생겼고, 이제 그 사본들을 맞추는 게 일이 됐습니다.",
+  br_zone:"가용 영역이 여러 개인 클라우드 리전으로 옮겼습니다. 오늘 그중 하나의 전원이 나갑니다.",
+  br_chat:"앱에 학교 공연 실시간 방송과 채팅이 생겼습니다.",
+  br_batch:"해외 협력 가게가 생겨서 매일 밤 은행과 돈을 정산합니다.",
+  br_global:"시즌 피날레: 앱이 전 세계에 출시됩니다.",
   L_chat_t:"콘서트 실시간 채팅", L_chat_tag:"방송 동안 팬 26,000명이 채팅창을 열어 둡니다.",
   L_chat_story:"20시에 밴드 방송이 시작되면 팬 26,000명이 채팅창을 엽니다. 시청자마다 웹 서버 한 대에 웹소켓 연결을 하나씩 열어 두고, 모든 메시지는 모든 시청자에게 가야 합니다. 서버 한 대로는 그 많은 연결을 들고 있을 수 없지만, 서로 이야기하지 못하는 서버 여러 대는 채팅방을 여러 개로 쪼개 버립니다.",
   L_chat_hint:"요청 수만이 아니라 연결 수를 세세요. M 서버 한 대는 열린 채팅 8,000개를 들고 있습니다. 서버가 두 대 이상이면 Pub/Sub 브로커가 있어야 메시지가 다른 서버의 시청자에게도 갑니다.",
@@ -2177,7 +2729,7 @@ ko: {
   shiftOk:'{n}번째 근무 통과', runOver:'{n}번째 근무에서 끝났습니다', ocRecord:'역대 최고: {n}번째 근무', nextShift:'다음 근무', newRun:'새로 시작',
   pickPerk:'{n}번째 근무에 가져갈 혜택을 하나 고르세요', pickTitle:'근무 교대', perkGot:'혜택: {p}', freePolicy:'무료 정책: {p}',
   pk_cash:'예산 추가', pkd_cash:'지금 바로 +$700.', pk_thrift:'예약 요금제', pkd_thrift:'남은 근무 동안 유지비가 20% 줄어듭니다. 클라우드는 장비를 미리 약정하면 할인해 줍니다.',
-  pk_premium:'유료 요금제', pkd_premium:'처리한 사용자 한 명당 수익이 15% 늘어납니다.', pk_server:'예비 서버', pkd_server:'M 크기 웹 서버 한 대를 무료로 받습니다. 자리가 다 찼으면 무료 업그레이드를 받습니다.',
+  pk_premium:'유료 요금제', pkd_premium:'처리한 사용자 한 명당 수익이 15% 늘어납니다.', pk_tune:'커널 튜닝', pkd_tune:'모든 웹 서버가 요청을 15% 더 처리합니다(겹쳐 쌓임).', pk_dbtune:'쿼리 튜닝', pkd_dbtune:'DB가 일을 20% 더 처리합니다(겹쳐 쌓임).', pk_server:'예비 서버', pkd_server:'M 크기 웹 서버 한 대를 무료로 받습니다. 자리가 다 찼으면 무료 업그레이드를 받습니다.',
   pk_policy:'플랫폼 팀', pkd_policy:'아직 없는 정책 하나를 무료로 받습니다.', pk_cache:'더 큰 캐시', pkd_cache:'캐시가 한 단계 커집니다. 캐시가 없으면 M 캐시를 무료로 받습니다.',
   challenges:'도전 과제', chIntro:'같은 사건, 더 어려운 규칙. ★★를 받으면 완료입니다.', chLocked:'이 사건을 ★ 이상으로 깨면 도전 과제가 열립니다.',
   ch_budget:'예산 절반', chd_budget:'돈을 50%만 가지고 시작합니다.', ch_crowd:'인파 폭증', chd_crowd:'트래픽과 봇이 30% 더 옵니다.', ch_nocache:'캐시 없이', chd_nocache:'캐시를 지을 수 없습니다.',
@@ -2201,7 +2753,7 @@ ko: {
   cd_menu:'메뉴 공개까지 {t}', cd_open:'수강신청 오픈까지 {t}', cd_sale:'예매 시작까지 {t}', cd_attack:'공격 예상까지 {t}',
   newTitle:'이번 사건에서 새로 나온 장비', sound:'소리 켜기/끄기', s_err:'오류', retrySame:'다시 도전 (같은 구성)', freshStart:'처음부터',
   co_peak:'예상 최대 ~{p}건/s. 트래픽을 받는 서버들의 총 처리 용량은 {c}건/s입니다.', co_bots:' 봇도 ~{b}건/s 더 옵니다.',
-  co_hot:'{c} 부하 {u}%. 용량을 늘리거나 부하를 덜어 주세요.', co_down:'{c} 다운. 그쪽 트래픽은 실패하거나 다른 상자로 넘어가고 있습니다.',
+  co_hot:'{c} 부하 {u}%. 용량을 늘리거나 부하를 덜어 주세요.', co_down:'{c} 다운. 그쪽 트래픽은 실패하거나 다른 상자로 넘어가고 있습니다.', co_blind:'아직 시스템 안이 보이지 않습니다. 사용자들은 사이트가 느리고 자꾸 실패한다고 합니다.',
   co_ok:'모든 상자가 부하 90% 아래입니다. 그래프를 지켜보세요.', co_unknown:'최대치는 아무도 모릅니다. 파도를 보고 빨리 대응하세요.',
   miss0:'★은 사용자 {a} 처리가 필요했습니다. 결과는 {v}.', miss1:'★★은 사용자 {b} 처리가 필요했습니다. 결과는 {v}.', miss2:'★★★은 끝날 때 자금 {m}이 필요했습니다. 남은 자금은 {v}.',
   t_clean3:'고칠 게 없습니다. 다음 사건으로 가세요.',
@@ -2230,7 +2782,7 @@ ko: {
   size0:'소형', size1:'중형', size2:'대형',
   u_req:'건/s', u_units:'단위/s', u_w:'쓰기/s',
   upgrades:'정책', backoff:'재시도 백오프', backoffDesc:'실패한 사용자가 새로고침을 연타하는 대신, 조금씩 무작위로 간격을 늘려 가며 다시 시도합니다.', backoffBuy:'켜기 · {p}', backoffOn:'켜짐', backoffOff:'꺼짐',
-  sandboxCtl:'트래픽 조절', sbRps:'트래픽', sbWrite:'쓰기 비율', sbBot:'봇 비율', sbLock:'핫 로우 락 (모두 같은 행에 씀)', sbSpike:'10초간 ×5 폭증', sbChaos:'서버 하나 무작위로 죽이기', sbFlush:'캐시 재시작',
+  lbTitle:'오늘의 순위표', lbLoading:'불러오는 중…', lbEmpty:'오늘은 아직 기록이 없습니다.', lbOff:'지금은 순위표에 연결할 수 없습니다.', lbName:'순위표에 쓸 이름', lbSend:'내 점수 올리기', lbSent:'점수를 올렸습니다', lbNeedName:'이름을 먼저 쓰세요.', lbFail:'올리지 못했습니다. 오늘 순위표에 같은 이름이 이미 있을 수 있습니다.', rpWatch:'다시 보기', rpOn:'다시 보기: 방금 판을 4배속으로 다시 봅니다. 같은 순간에 같은 행동이 일어납니다.', rpLocked:'다시 보기 중입니다. 직접 하려면 다시 시작하세요.', sbShare:'공유 링크 복사', sbCopied:'링크를 복사했습니다:', sbCopyHint:'이 링크를 복사하세요:', sbLoaded:'공유받은 샌드박스를 불러왔습니다', sandboxCtl:'트래픽 조절', sbRps:'트래픽', sbWrite:'쓰기 비율', sbBot:'봇 비율', sbLock:'핫 로우 락 (모두 같은 행에 씀)', sbSpike:'10초간 ×5 폭증', sbChaos:'서버 하나 무작위로 죽이기', sbFlush:'캐시 재시작',
   chTraffic:'트래픽', chLatency:'지연 시간', chErrors:'오류', chMoney:'자금',
   lg_in:'유입', lg_ok:'처리', lg_fail:'실패', lg_bot:'봇', lg_sla:'1초 한도', lg_err:'실패', lg_retry:'재시도', lg_money:'잔액', lg_goal:'★★★ 목표',
   ev_crash:'{c} 다운', ev_overload:'{c} 과부하', ev_recover:'{c} 복구', ev_retry:'재시도 폭풍: 실패한 사용자들이 새로고침을 연타합니다',
@@ -2268,7 +2820,7 @@ ko: {
   L_ddos_hint:'봇은 캐시를 우회합니다. 레이트 리미터가 앞단에서 대부분을 막아 주지만, 홍수 전체를 검사할 만큼 커야 합니다.',
   L_sandbox_t:'샌드박스', L_sandbox_tag:'돈 걱정 없이, 트래픽을 직접 만들고, 마음껏 부숴 보세요.',
   L_sandbox_story:'', L_sandbox_hint:'캐시 없이 폭증을 일으켜 본 뒤 캐시를 지어 보세요. 서버를 하나씩 죽이면서 나머지가 어떻게 버티는지도 보세요.',
-  c_clean:'거의 아무것도 실패하지 않았습니다. 시스템에 여유가 있었습니다.', t_clean:'★★★을 노린다면, 모든 장비가 유지비만큼 일했는지 확인해 보세요.',
+  c_clean:'거의 아무것도 실패하지 않았습니다.', t_clean:'★★★을 노린다면, 모든 장비가 유지비만큼 일했는지 확인해 보세요.',
   c_bankrupt:'사건이 끝나기 전에 자금이 바닥났습니다.', t_bankrupt:'모든 장비는 초마다 돈이 듭니다. 폭증에 필요한 만큼만 짓고, 지나가면 남는 건 철거하세요.',
   c_servers:'웹 서버 용량이 모자라서 요청이 대기열에서 시간 초과됐습니다.', t_servers:'폭증 전에 서버를 늘리거나 업그레이드하세요. 새 서버는 켜지는 데 몇 초 걸립니다.',
   c_noLB:'서버 한 대만 트래픽을 받았습니다. 로드 밸런서가 없어서 나머지는 놀고 있었습니다.', t_noLB:'로드 밸런서를 지어서 모든 서버에 트래픽을 나누세요.',
@@ -2289,6 +2841,9 @@ ko: {
   pold_autoscale:"서버 부하가 75%를 넘은 채로 이어지면 서버를 늘리고, 한가하면 줄입니다. 늘린 서버는 지금 가장 큰 서버와 같은 크기이고, 필요할 때 빌리는 거라 유지비가 60% 비싸고, 켜지는 데 몇 초 걸립니다. 로드 밸런서가 있어야 합니다.",
   pold_canary:"새 버전을 서버 한 대에만 먼저 올립니다. 오류가 치솟으면 모두에게 퍼지기 전에 알아서 되돌립니다.",
   pold_degrade:"추천, 조회수 같은 부가 기능을 꺼서 서버 일과 주 DB의 읽기 일을 30% 줄입니다. 쓰기는 그대로입니다. 핵심 페이지는 그대로 나가지만, 요청당 수익이 15% 줄어듭니다.",
+  polTurnOn:"켜기", polTurnOff:"끄기", polLocked:"하루가 시작되면 바꿀 수 없습니다.", spotNote:"스팟 서버: 값이 절반이지만, 제공자가 2분 전에 알리고 회수할 수 있습니다.", resNote:"예약 서버: 미리 약정한 서버라서 유지비가 55%입니다.",
+  goalLag:"주문이 {s}초 넘게 늦으면 별은 하나까지입니다", goalBill:"★★는 자금도 {m}보다 많이 남아야 합니다", goalExfil:"★★는 도난 토큰을 8초 안에 무력화해야 합니다", goalLeak:"★★ 이상은 메모리 누수도 고쳐야 합니다",
+  ev_spotWarn:"스팟 회수 예고: 제공자가 곧 스팟 서버를 회수합니다", c_oomLate:"수정이 적용되기 전에 누수로 서버가 쓰러졌습니다. 적용된 뒤에는 버텼습니다.", t_oomLate:"수정을 더 빨리 내보내세요. 서버가 쓰러지기 시작하면 바로 로그를 켜고 원인을 읽은 뒤 고치세요.",
   degTurnOn:"켜기 (가벼운 모드)", degTurnOff:"끄기 (전체 기능)", canaryLate:"배포가 이미 시작돼서 바꿀 수 없습니다.",
   rollback:"지금 롤백", rbRunning:"롤백 중… {s}초", rbDoneTxt:"이전 버전으로 되돌렸습니다.", rbHint:"버그 표시가 붙은 서버에서 새 버전이 요청을 실패시키고 있습니다.",
   brk_closed:"닫힘", brk_open:"열림", brk_half:"시험 중",
@@ -2381,6 +2936,32 @@ en: {
   priority:["Priority & throttling", "Urgent work gets first claim on a machine; less urgent work only uses what is left over.", "An ambulance gets the road first; delivery trucks drive in the gaps.", "'Low-priority job' makes the settlement use only the CPU that users leave free. Users are safe, but the job may miss its deadline.", "Linux nice levels, Kubernetes priority classes and per-queue concurrency limits do this. Separate machines (workers) are the stronger guarantee: on shared machines a busy job still slows its neighbours a little (memory, cache, disk)."],
   region:["Region", "A separate group of data centers far away (for example US-East or EU-West). Putting servers and a read copy of the data there puts them close to those users.", "Opening a second store across the ocean instead of shipping every order from home.", "The US region box is web servers plus a read copy of your data. It answers overseas reads nearby; their writes still travel to the main database at home. Capacity 300 / 700 / 1,600 req/s. The game counts far users who give up, but does not add the ocean to the latency chart.", "A round trip between Seoul and the US west coast takes about 120–150 ms in practice (light in fiber alone needs about 90 ms), and a page that needs 4–6 round trips feels slow. Multi-region setups usually keep one primary for writes, or use a database built for many writers (Spanner, DynamoDB global tables)."],
   geodns:["GeoDNS", "DNS that answers with a different server address depending on where the user is, so each user is sent to the nearest region.", "One phone number for a help line that rings the office in your own country.", "Turn it on in Policies. Without it nobody learns the US region's address, so the region sits idle.", "Route 53 latency-based routing and Cloudflare load balancing do this; anycast reaches a similar result without DNS, by routing one IP address to the nearest site. DNS answers are cached for the record's TTL, so moving users to another region is not instant."],
+  index:["Database index", "A sorted lookup structure (usually a B-tree) on a column, so the database can jump to matching rows instead of reading the whole table.", "The index at the back of a book: you look up a word and go straight to the page instead of reading every page.", "Without it every search is a full table scan and the database does about 3× the work. Building it online takes 20 s and costs 20% of the database meanwhile.", "PostgreSQL CREATE INDEX CONCURRENTLY and MySQL online DDL build an index without locking writes, but it still takes time and I/O. Indexes also slow writes a little and take space, so you add the ones your queries need. EXPLAIN shows whether a query uses one."],
+  nplus1:["N+1 query", "A page loads a list with one query, then runs one more query for each of the N items, so N+1 queries instead of 1 or 2.", "Asking a librarian for a list of books, then going back to the desk once for each book instead of asking for all of them at once.", "Until the fix ships, the database does twice the work for every search page. The fix rolls out over 15 s.", "ORMs make this easy to write by accident (lazy loading). Fixes: eager loading / JOIN, or one IN (...) query, or a batching layer like DataLoader. It often hides in development because the test data is small."],
+  slowlog:["Slow query log", "A database log of every query that took longer than a set time, with how long it took and how many rows it read.", "A security camera that only records the customers who held up the line.", "Turning it on shows FULL SCAN and N+1 tags on the database box. It fixes nothing; it tells you what to fix.", "MySQL slow_query_log and PostgreSQL log_min_duration_statement catch slow queries over a threshold. An N+1 is many fast queries, so you spot it by call counts in pg_stat_statements or in APM traces instead. The in-game policy turns on both."],
+  conlag:["Consumer lag", "How far the consumers of a queue are behind: how many messages (or seconds) are waiting to be processed.", "The number of people in the queue in front of you at the bank, and how long that will take.", "Order lag in the Mission panel = messages in the queue ÷ how fast they leave. Over 20 s breaks the promise to customers.", "Kafka consumer-group lag and SQS ApproximateAgeOfOldestMessage are standard alerts. Lag that keeps rising means consumers are falling behind, often because a poison message blocks a partition. Lag that stays high but flat means consumers only just keep pace with a backlog."],
+  dlq:["Dead-letter queue", "A side queue where messages go after they fail a set number of times, so one bad message cannot block the rest.", "A letter with an impossible address goes to the post office's dead-letter office instead of being delivered again and again.", "With it on, malformed orders are moved aside and consumers keep working. Without it, each one is retried forever and blocks part of the consumers.", "SQS redrive policies, RabbitMQ dead-letter exchanges and Kafka error topics do this. Someone still has to look at the DLQ, fix the cause and replay the messages, so alert on its size."],
+  backpressure:["Backpressure", "A full stage tells the stage before it to slow down or stop sending, instead of silently piling up work or passing the overload on.", "A full restaurant puts names on a waiting list instead of seating everyone in the kitchen.", "With it on, a full queue answers \"try again later\" (HTTP 429). Without it, the extra orders go straight to the database, which can fall over.", "Bounded queues, HTTP 429 / 503 with Retry-After, TCP flow control and reactive streams all do this. Rejecting early is kinder than timing out late."],
+  extdep:["External dependency", "A service run by someone else that your requests call, such as a payment, map, email or login provider.", "A shop that sells your goods but uses another company's card machine: when their machine is slow, your queue grows.", "About one request in seven is a checkout that calls the payment provider. From 19:00 it answers in 1 s instead of 60 ms.", "You cannot fix their outage, only contain it: timeouts, retries with backoff, breakers, bulkheads, fallbacks and status pages. Check the provider's SLA and plan for when it breaks."],
+  timeoutbud:["Timeout budget", "The longest one call may take before your code gives up. The budgets of all calls in a request must fit inside what the user will wait.", "Deciding you will wait 10 minutes for a bus before walking, instead of waiting all day.", "With the 0.3 s payment timeout, a thread waits at most 0.3 s instead of 1 s, so browsing is safe again. But every checkout that hits the limit fails, even though the provider would have answered.", "Many HTTP clients have no timeout, or a very long one, by default. Set connect and read timeouts on every outbound call. Deadline propagation (gRPC deadlines) passes the remaining budget down the chain. Careful with payments: a timeout does not mean the charge failed. The provider may still charge, so send an idempotency key with every payment call and reconcile unknown results later."],
+  bulkhead:["Bulkhead", "Separate pools of threads or connections for different kinds of work, so one slow dependency can only exhaust its own pool.", "The watertight walls in a ship: one flooded room does not sink the whole ship.", "With it on, checkouts can use at most 40% of the server threads. When the provider is slow, browsing keeps the other 60%, and checkouts that fit in the pool still go through slowly.", "Resilience4j and Hystrix thread-pool or semaphore bulkheads, separate connection pools, or separate service instances per feature. Pair it with timeouts and a breaker."],
+  microsvc:["Microservices", "Splitting one application into several small services, each owned by one team and deployed on its own, talking over the network.", "A restaurant where the grill, the salad bar and the dessert counter each run themselves: faster changes, but a slow counter holds up every plate.", "Every product page calls inventory, reviews and recommendations in turn. When reviews slows to 1.2 s, every page waits and the web servers run out of threads.", "Network calls fail and slow down in ways function calls don't. Teams need timeouts, retries with backoff, fallbacks and tracing for every call. Many companies split only where team boundaries make it worth the cost."],
+  apigw:["API gateway", "One entry point in front of your services. It checks logins once, applies rate limits and can combine several calls into one response for the app.", "A hotel front desk: guests ask one person, who calls housekeeping, the kitchen and the concierge for them.", "Without it the app makes several round trips per page, so the servers do about 1.3× the work. With it they do the work once.", "Kong, AWS API Gateway, Envoy and NGINX are common. A backend-for-frontend (BFF) is a gateway tailored to one app. Keep business logic out of the gateway, or it becomes a new monolith."],
+  tracing:["Distributed tracing", "Following one request through every service it touches, with the time spent in each call, so you can see where it got slow.", "A parcel tracking page that shows every depot the box passed through and how long it sat in each.", "With tracing on, the board shows each service's call time, so you know which one needs a fallback.", "OpenTelemetry is the standard way to emit traces; Jaeger, Zipkin, Tempo and APM vendors store and show them. Each request carries a trace ID in its headers. Traces are usually sampled to keep costs down."],
+  fallback:["Fallback", "What you do when a call fails or is too slow: return a default, a cached value or a smaller page instead of an error.", "If the bakery is out of your bread, they sell you a similar one instead of sending you home empty-handed.", "A fallback gives up on that service after 50 ms and shows the page without it. Only worth it for parts the page can live without.", "Show the page without recommendations, use last known stock, or hide the reviews box. Pair a short timeout with a circuit breaker. Never fall back silently on things that must be right, like prices or payments."],
+  zdmig:["Expand/contract migration", "Changing a database schema in safe steps: add the new thing, write to both, backfill, switch reads, then remove the old thing. No step locks the table or breaks the running code.", "Building a new bridge next to the old one, moving traffic over, and only then knocking the old one down.", "A plain ALTER TABLE locks the busiest table for 25 s. Expand/contract has no lock, costs 25% of the database while it copies data, and keeps the old code able to read the schema.", "Tools like gh-ost, pt-online-schema-change and pgroll help. Some changes (adding a nullable column in PostgreSQL 11+) are instant anyway; others rewrite the table. Always check what your database does for that exact change."],
+  bluegreen:["Blue-green deployment", "Running two identical fleets. The new version starts on the idle one (green), traffic moves over, and the old one (blue) stays ready so you can switch back.", "Setting up the new stage behind the curtain, then turning the lights onto it. If it goes wrong, turn them back.", "Switching back takes 3 s, but only if the old code can still read the database. That is why it needs expand/contract here.", "Costs double capacity during the switch. Database changes are the hard part: both versions must work with the same schema. Kubernetes, load balancer target groups and DNS can all do the switch."],
+  featflag:["Feature flag", "A switch in the code that turns a feature on or off at runtime, for everyone or for a share of users, without a new deploy.", "A dimmer switch: try the new lamp at 5% brightness before lighting the whole room.", "With the flag, only 5% of users see the buggy feature and it is switched off 3 s after the error alert.", "LaunchDarkly, Unleash, Flagsmith and home-grown config systems. Separates deploying code from releasing a feature. Old flags pile up, so remove them once a feature is fully on."],
+  reserved:["Reserved capacity", "Committing to pay for servers ahead of time (often for 1 or 3 years) in exchange for a big discount.", "A monthly train pass: cheaper per trip if you travel every day, wasted if you don't.", "Before Start you pay $200 and your own servers' upkeep drops to 55%.", "AWS Reserved Instances and Savings Plans, GCP committed use discounts and Azure reservations: typically 30–70% off. Reserve the baseline you always run, not the peak."],
+  spot:["Spot instances", "The cloud's spare capacity sold at a steep discount. The provider can take it back with a short warning when it needs it.", "Standby airline tickets: very cheap, but you may be bumped off the flight.", "Autoscaled servers cost half instead of +60%, but at 09:01:35 the cloud takes them back and autoscaling must replace them.", "AWS gives a 2-minute warning, GCP and Azure about 30 seconds. Good for stateless web servers, batch jobs and CI. Mix spot with on-demand so losing all spot servers does not take you down."],
+  costcap:["Autoscaling limits", "A maximum on how many servers autoscaling may add, so a bug or an attack can't grow the bill without end.", "A spending limit on a card: it stops a runaway bill, but it can also stop a purchase you wanted.", "With the cap, autoscaling adds at most 2 servers, even while a scraper drives the load up.", "Set max size on every autoscaling group, add budget alerts, and block scrapers at the edge. Many surprise cloud bills come from loops or bots that autoscaling happily followed."],
+  observ:["Metrics, logs and traces", "The three main ways to see inside a running system. Metrics are numbers over time, logs are records of events, traces follow one request.", "A car's dashboard (metrics), its trip recorder (logs) and a mechanic following one noise through the engine (traces).", "Here you start blind. Metrics show load and the charts, logs show why a server crashed, and alerts page you.", "Prometheus and Grafana for metrics, Loki or ELK for logs, OpenTelemetry for all three. Collect before you need it: you can't add logs to an outage that already happened."],
+  alerting:["Alerting", "Rules that watch metrics and page a person when something needs attention, like errors above 2% for 5 minutes.", "A smoke alarm: you don't stare at the ceiling, it tells you.", "With alerts on, the pager tells you when a server crashes or recovers. Without them you only notice from the users.", "Alert on symptoms users feel (errors, latency) rather than every cause. Too many alerts and people ignore them (alert fatigue). Every alert should have a runbook."],
+  memleak:["Memory leak", "A bug where a program keeps memory it no longer needs, so its memory use grows until it runs out and crashes.", "A sink with the plug half in: it fills slowly until it overflows.", "Every server slows as its memory fills, then crashes with OutOfMemoryError and restarts. More servers or restarts only buy time.", "Typical causes: caches without limits, listeners never removed, growing global lists. Heap dumps and profilers find them. Restarting on a schedule is a stopgap, not a fix."],
+  credstuff:["Credential stuffing", "Trying username and password pairs leaked from other sites, hoping people reused them. Bots spread the attempts over thousands of IP addresses.", "A thief trying every key from a found keyring on every door in the street.", "Every attempt runs a slow password hash, about 6 normal requests of CPU. An IP limiter blocks only half, because the attack is spread out.", "Defend with per-account rate limits and lockouts, breached-password checks, bot detection, CAPTCHAs and multi-factor authentication. Watch the login failure rate."],
+  pwhash:["Password hashing", "Storing passwords as slow, salted hashes (bcrypt, scrypt, Argon2), so a stolen database can't be reversed into passwords.", "A lock that takes a second to turn: fine for the owner, painful for a thief with a million keys.", "Checking a password is slow on purpose, so every login attempt costs about 6 normal requests of server CPU.", "Never store plain text or fast hashes like MD5 or SHA-1. Tune the cost so one check takes around 100 ms. The slowness that stops cracking also makes login floods expensive."],
+  sessjwt:["Sessions vs JWT", "A session is a random ID whose data lives on the server (often in a database). A JWT is a signed token that carries the data itself, so the server only checks the signature.", "A coat-check ticket (the coat stays with the venue) versus a signed letter (the letter says who you are).", "With sessions, every request looks itself up in the database (costs 20% of it here). With JWT there is no lookup, but one stolen token can't be cancelled on its own.", "JWTs suit many services checking identity without a shared store. Keep them short-lived (minutes) with refresh tokens, or keep a deny-list, which brings back a lookup. Sessions are simpler to revoke."],
+  revoke:["Revoking tokens", "Making issued login tokens stop working before they expire, for example after they leak.", "Changing the locks after a key is stolen.", "Sessions: delete only the stolen ones, instantly. JWT: rotate the signing key, which logs every user out and sends them all through the slow login at once.", "Short token lifetimes limit the damage. Rotate keys with overlap (old and new both valid briefly) when there is no leak. Never write tokens or passwords to logs."],
 },
 ko: {
   request:['요청', '사용자의 앱이 서버에 보내는 메시지예요. 뭔가를 보여 달라고(메뉴 보기) 하거나, 바꿔 달라고(수강 신청) 합니다.', '식당 주방에 들어가는 주문서.', '보드 위를 움직이는 점 하나하나가 요청 묶음이에요.', '웹에서는 보통 HTTP 요청이에요. 읽을 때는 GET /menu, 쓸 때는 POST /enroll 같은 식이죠.'],
@@ -2428,6 +3009,32 @@ ko: {
   priority:["우선순위와 조절", "급한 일이 먼저 장비를 쓰고, 덜 급한 일은 남는 만큼만 쓰게 하는 거예요.", "구급차가 먼저 지나가고, 택배 트럭은 그 사이 빈틈으로 다니는 것과 같아요.", "'정산을 낮은 우선순위로'를 켜면 정산은 사용자가 남긴 CPU만 써요. 사용자는 안전하지만 정산이 마감을 넘길 수 있어요.", "리눅스 nice, 쿠버네티스 PriorityClass, 큐별 동시 실행 제한이 이런 일을 해요. 장비를 아예 나누는 워커가 더 확실해요. 같은 장비를 나눠 쓰면 바쁜 작업이 메모리, 캐시, 디스크를 통해 옆 작업을 조금은 느리게 만들어요."],
   region:["리전", "멀리 떨어진 별도의 데이터센터 묶음이에요(예: 미국 동부, 유럽 서부). 그곳에 서버와 데이터 읽기 사본을 두면 그 지역 사용자와 가까워져요.", "모든 주문을 본점에서 배송하는 대신, 바다 건너에 지점을 하나 더 내는 것과 같아요.", "미국 리전 상자는 웹 서버와 데이터 읽기 사본을 묶은 거예요. 해외 사용자의 읽기 요청에는 가까이서 응답하고, 쓰기는 여전히 바다 건너 본사의 메인 DB로 가요. 용량은 초당 300 / 700 / 1,600건이에요. 게임은 기다리다 떠난 먼 사용자는 세지만, 바다를 건너는 시간을 지연 시간 그래프에 더하지는 않아요.", "서울과 미국 서부를 한 번 왕복하는 데 실제로 120~150ms쯤 걸려요(광섬유 속 빛만으로도 약 90ms예요). 페이지 하나에 왕복이 4~6번 필요하면 느리게 느껴져요. 멀티 리전은 보통 쓰기용 메인 DB를 하나만 두거나, Spanner나 DynamoDB 글로벌 테이블처럼 여러 곳에서 쓸 수 있게 만든 DB를 써요."],
   geodns:["GeoDNS", "사용자가 어디 있는지에 따라 다른 서버 주소를 알려 주는 DNS예요. 사용자를 가장 가까운 리전으로 보내요.", "같은 대표 번호로 전화해도 우리나라 지점으로 연결되는 고객센터와 같아요.", "정책에서 켜요. 끄면 아무도 미국 리전의 주소를 모르니, 지어 놓아도 놀아요.", "Route 53 지연 시간 기반 라우팅과 Cloudflare 로드 밸런싱이 이런 일을 해요. 애니캐스트는 DNS 없이, 같은 IP 주소를 가장 가까운 곳으로 보내 비슷한 효과를 내요. DNS 응답은 레코드의 TTL 동안 캐시되므로 사용자를 다른 리전으로 옮기는 데 시간이 걸려요."],
+  index:["DB 인덱스", "컬럼에 만들어 두는 정렬된 찾아보기 구조예요(보통 B-트리). DB가 테이블 전체를 읽지 않고 맞는 행으로 바로 갈 수 있어요.", "책 뒤의 찾아보기와 같아요. 단어를 찾아 바로 그 쪽으로 가지, 모든 쪽을 읽지 않아요.", "인덱스가 없으면 검색마다 풀 테이블 스캔이 일어나서 DB 일이 3배쯤 돼요. 온라인으로 만드는 데 20초가 걸리고, 그동안 DB 성능의 20%를 써요.", "PostgreSQL의 CREATE INDEX CONCURRENTLY나 MySQL 온라인 DDL은 쓰기를 막지 않고 인덱스를 만들지만, 시간과 I/O는 들어요. 인덱스는 쓰기를 조금 느리게 하고 공간도 차지하니, 쿼리에 필요한 것만 만들어요. EXPLAIN으로 쿼리가 인덱스를 쓰는지 볼 수 있어요."],
+  nplus1:["N+1 쿼리", "목록을 쿼리 한 번으로 불러온 뒤, N개 항목마다 쿼리를 한 번씩 더 보내는 거예요. 1~2번이면 될 것을 N+1번 보내요.", "사서에게 책 목록을 받은 뒤, 한꺼번에 묻지 않고 책 한 권마다 다시 창구에 가는 것과 같아요.", "수정이 배포되기 전까지 검색 페이지마다 DB 일이 두 배가 돼요. 수정은 15초에 걸쳐 배포돼요.", "ORM의 지연 로딩 때문에 모르고 쓰기 쉬워요. 해결책은 즉시 로딩이나 JOIN, IN (...) 쿼리 한 번, DataLoader 같은 묶음 처리예요. 개발할 때는 데이터가 적어서 잘 안 보여요."],
+  slowlog:["슬로 쿼리 로그", "정해 둔 시간보다 오래 걸린 쿼리를, 걸린 시간과 읽은 행 수와 함께 남기는 DB 로그예요.", "줄을 막은 손님만 찍는 방범 카메라와 같아요.", "켜면 DB 상자에 풀 스캔, N+1 표시가 나와요. 그 자체로는 아무것도 고치지 않고, 무엇을 고칠지 알려 줘요.", "MySQL slow_query_log와 PostgreSQL log_min_duration_statement는 기준 시간보다 느린 쿼리를 잡아요. N+1은 빠른 쿼리가 아주 많이 오는 거라서, pg_stat_statements의 호출 횟수나 APM 트레이스로 찾아요. 게임 속 정책은 둘 다 켜요."],
+  conlag:["컨슈머 랙", "큐의 컨슈머가 얼마나 뒤처졌는지예요. 처리를 기다리는 메시지 수(또는 시간)로 나타내요.", "은행에서 내 앞에 몇 명이 있고, 얼마나 걸릴지와 같아요.", "임무 패널의 주문 지연 = 큐에 쌓인 메시지 ÷ 빠져나가는 속도예요. 20초를 넘으면 고객과의 약속을 어긴 거예요.", "Kafka 컨슈머 그룹 랙, SQS ApproximateAgeOfOldestMessage가 대표적인 알림이에요. 랙이 계속 늘면 컨슈머가 뒤처지는 거예요. 독 메시지(poison message)가 파티션을 막고 있는 경우가 많아요. 높은 채로 그대로면 컨슈머가 밀린 일을 겨우 따라가는 중이에요."],
+  dlq:["데드 레터 큐", "정해진 횟수만큼 실패한 메시지를 옮겨 두는 별도의 큐예요. 나쁜 메시지 하나가 나머지를 막지 못하게 해요.", "주소가 잘못된 편지를 계속 배달하려 하지 않고, 우체국의 반송 보관소로 보내는 것과 같아요.", "켜면 형식이 잘못된 주문이 따로 빠지고 컨슈머는 계속 일해요. 끄면 그 주문이 끝없이 재시도되며 컨슈머 일부를 막아요.", "SQS 리드라이브 정책, RabbitMQ 데드 레터 익스체인지, Kafka 에러 토픽이 이런 일을 해요. 누군가 DLQ를 보고 원인을 고친 뒤 메시지를 다시 넣어야 하니, DLQ 크기에 알림을 걸어요."],
+  backpressure:["백프레셔", "가득 찬 단계가 앞 단계에 속도를 줄이거나 보내지 말라고 알리는 거예요. 몰래 일을 쌓거나 과부하를 다음으로 넘기지 않아요.", "꽉 찬 식당이 손님을 주방에 앉히지 않고 대기 명단에 이름을 적는 것과 같아요.", "켜면 가득 찬 큐가 HTTP 429, 곧 \"잠시 후 다시\"라고 답해요. 끄면 남는 주문이 DB로 바로 가서 DB가 쓰러질 수 있어요.", "크기가 정해진 큐, Retry-After가 붙은 HTTP 429/503, TCP 흐름 제어, 리액티브 스트림이 이런 일을 해요. 늦게 타임아웃 나는 것보다 일찍 거절하는 편이 친절해요."],
+  extdep:["외부 의존성", "내 요청이 호출하는, 다른 회사가 운영하는 서비스예요. 결제, 지도, 메일, 로그인 같은 것들이에요.", "가게는 내 것이지만 카드 단말기는 다른 회사 것이라서, 그 단말기가 느리면 내 가게 줄이 길어지는 것과 같아요.", "요청 일곱 건 중 한 건쯤이 결제사를 호출하는 결제예요. 19시부터 60ms 대신 1초 만에 응답해요.", "남의 장애는 고칠 수 없고 가둘 수만 있어요. 타임아웃, 백오프 재시도, 브레이커, 벌크헤드, 대체 경로, 상태 페이지가 필요해요. 결제사의 SLA를 확인하고 망가질 때를 대비해요."],
+  timeoutbud:["타임아웃 예산", "호출 하나가 걸려도 되는 최대 시간이에요. 한 요청 안의 모든 호출 예산을 더해도 사용자가 기다릴 시간 안에 들어가야 해요.", "버스를 하루 종일 기다리지 않고, 10분 기다려도 안 오면 걷기로 정하는 것과 같아요.", "결제 타임아웃 0.3초를 켜면 스레드가 1초가 아니라 최대 0.3초만 기다려서, 상품 보기는 다시 안전해져요. 대신 시간을 넘긴 결제는 결제사가 곧 답했을 텐데도 모두 실패해요.", "많은 HTTP 클라이언트는 기본 타임아웃이 없거나 아주 길어요. 바깥으로 나가는 모든 호출에 연결·읽기 타임아웃을 걸어요. gRPC 데드라인처럼 남은 예산을 아래로 넘겨 주는 방법도 있어요. 결제는 조심해야 해요. 타임아웃이 났다고 결제가 실패한 건 아니에요. 결제사가 돈을 받았을 수도 있으니, 결제 호출마다 멱등성 키를 보내고 결과를 모르는 건 나중에 대사(reconciliation)로 맞춰요."],
+  bulkhead:["벌크헤드", "일의 종류마다 스레드나 커넥션 풀을 따로 두는 거예요. 느린 의존성 하나가 자기 풀만 다 쓰게 돼요.", "배의 방수 격벽과 같아요. 방 하나에 물이 차도 배 전체가 가라앉지 않아요.", "켜면 결제는 서버 스레드를 최대 40%까지만 써요. 결제사가 느려도 상품 보기는 나머지 60%를 계속 쓰고, 풀에 들어간 결제는 느리게라도 성공해요.", "Resilience4j와 Hystrix의 스레드 풀/세마포어 벌크헤드, 커넥션 풀 분리, 기능별 서비스 인스턴스 분리가 있어요. 타임아웃, 브레이커와 함께 써요."],
+  microsvc:["마이크로서비스", "앱 하나를 작은 서비스 여러 개로 나누는 거예요. 서비스마다 한 팀이 맡고, 따로 배포하고, 네트워크로 대화해요.", "그릴, 샐러드 바, 디저트 코너가 각자 알아서 돌아가는 식당과 같아요. 바꾸기는 빠르지만, 한 코너가 느리면 모든 접시가 늦어요.", "상품 페이지마다 재고, 리뷰, 추천을 차례로 불러요. 리뷰가 1.2초로 느려지면 모든 페이지가 기다리고 웹 서버의 스레드가 바닥나요.", "네트워크 호출은 함수 호출과 달리 실패하고 느려져요. 호출마다 타임아웃, 백오프 재시도, 대체 경로, 추적이 필요해요. 많은 회사가 팀 경계처럼 비용을 감수할 만한 곳에서만 나눠요."],
+  apigw:["API 게이트웨이", "서비스들 앞에 두는 입구 하나예요. 로그인을 한 번만 확인하고, 속도 제한을 걸고, 여러 호출을 한 응답으로 묶어 앱에 줄 수 있어요.", "호텔 프런트와 같아요. 손님은 한 사람에게 말하고, 그 사람이 청소, 주방, 컨시어지에 대신 연락해요.", "없으면 앱이 페이지마다 여러 번 오가서 서버 일이 1.3배쯤 돼요. 있으면 한 번만 해요.", "Kong, AWS API Gateway, Envoy, NGINX를 많이 써요. BFF(backend-for-frontend)는 앱 하나에 맞춘 게이트웨이예요. 비즈니스 로직을 게이트웨이에 넣으면 새 모놀리스가 되니 조심해요."],
+  tracing:["분산 추적", "요청 하나가 거치는 모든 서비스와 호출마다 걸린 시간을 따라가서, 어디서 느려졌는지 보는 거예요.", "택배 조회 화면이 상자가 거친 물류 센터와 각각 머문 시간을 보여 주는 것과 같아요.", "추적을 켜면 화면에 서비스마다 호출 시간이 나와서, 어느 것에 대체 경로를 둘지 알 수 있어요.", "OpenTelemetry가 추적을 내보내는 표준이고, Jaeger, Zipkin, Tempo, APM 제품이 저장하고 보여 줘요. 요청마다 헤더에 추적 ID가 따라가요. 비용 때문에 보통 일부만 샘플링해요."],
+  fallback:["대체 경로(폴백)", "호출이 실패하거나 너무 느릴 때 오류 대신 기본값, 캐시된 값, 더 작은 페이지를 돌려주는 거예요.", "빵집에 원하는 빵이 없으면 빈손으로 보내지 않고 비슷한 빵을 파는 것과 같아요.", "대체 경로는 50ms 뒤에 그 서비스를 포기하고 그 부분 없이 페이지를 보여 줘요. 없어도 되는 부분에만 써요.", "추천 없이 보여 주기, 마지막 재고 값 쓰기, 리뷰 칸 숨기기 같은 것들이에요. 짧은 타임아웃과 서킷 브레이커를 같이 써요. 가격이나 결제처럼 반드시 맞아야 하는 것은 몰래 대체하면 안 돼요."],
+  zdmig:["확장/축소 마이그레이션", "스키마를 안전한 단계로 바꾸는 방법이에요. 새것을 더하고, 양쪽에 쓰고, 옛 데이터를 옮기고, 읽기를 바꾸고, 마지막에 옛것을 지워요. 어느 단계도 테이블을 잠그거나 돌아가는 코드를 깨지 않아요.", "옛 다리 옆에 새 다리를 짓고, 차를 옮긴 다음에야 옛 다리를 허무는 것과 같아요.", "평범한 ALTER TABLE은 가장 바쁜 테이블을 25초 잠가요. 확장/축소는 잠금이 없고, 데이터를 옮기는 동안 DB 성능의 25%를 쓰고, 옛 코드도 스키마를 계속 읽을 수 있어요.", "gh-ost, pt-online-schema-change, pgroll 같은 도구가 도와줘요. PostgreSQL 11 이상에서 NULL 허용 컬럼 추가처럼 원래 즉시 끝나는 변경도 있고, 테이블을 다시 쓰는 변경도 있어요. 그 변경을 DB가 어떻게 처리하는지 꼭 확인해요."],
+  bluegreen:["블루-그린 배포", "똑같은 서버 묶음 두 개를 두는 거예요. 새 버전을 쉬는 쪽(그린)에 띄우고 트래픽을 옮기고, 옛 쪽(블루)은 언제든 되돌릴 수 있게 남겨 둬요.", "막 뒤에서 새 무대를 꾸민 뒤 조명을 그쪽으로 돌리는 것과 같아요. 잘못되면 조명을 되돌려요.", "되돌리는 데 3초면 되지만, 옛 코드가 DB를 여전히 읽을 수 있을 때만이에요. 그래서 여기서는 확장/축소가 필요해요.", "바꾸는 동안 서버가 두 배로 들어요. 어려운 건 DB 변경이에요. 두 버전이 같은 스키마로 돌아가야 해요. 쿠버네티스, 로드밸런서 대상 그룹, DNS로 바꿀 수 있어요."],
+  featflag:["기능 플래그", "배포 없이 실행 중에 기능을 켜고 끄는 코드 속 스위치예요. 모두에게, 또는 사용자 일부에게만 켤 수 있어요.", "방 전체를 밝히기 전에 새 전등을 5% 밝기로 먼저 켜 보는 조광기와 같아요.", "플래그가 있으면 버그 있는 기능을 사용자 5%만 보고, 오류 알림 3초 뒤에 꺼져요.", "LaunchDarkly, Unleash, Flagsmith나 직접 만든 설정 시스템이 있어요. 코드 배포와 기능 공개를 떼어 놓아요. 오래된 플래그는 쌓이니, 기능을 다 켠 뒤에는 지워요."],
+  reserved:["예약 용량", "서버를 미리(보통 1년이나 3년) 쓰겠다고 약속하고 크게 할인받는 거예요.", "정기권과 같아요. 매일 타면 싸지만, 안 타면 버리는 돈이에요.", "시작 전에 $200을 내면 가진 서버의 유지비가 55%로 줄어요.", "AWS 예약 인스턴스와 Savings Plans, GCP 약정 사용 할인, Azure 예약이 있어요. 보통 30~70% 싸요. 피크가 아니라 늘 쓰는 기본량만큼 예약해요."],
+  spot:["스팟 인스턴스", "클라우드의 남는 자원을 크게 할인해서 파는 거예요. 업체가 필요하면 짧은 예고 뒤에 회수해요.", "항공사 대기 표와 같아요. 아주 싸지만 비행기에서 밀려날 수 있어요.", "늘어나는 서버가 +60% 대신 절반 값이에요. 대신 09:01:35에 클라우드가 회수하고, 오토스케일링이 다시 채워야 해요.", "AWS는 2분, GCP와 Azure는 30초쯤 미리 알려 줘요. 상태 없는 웹 서버, 배치 작업, CI에 잘 맞아요. 스팟이 다 사라져도 버티도록 일반 서버와 섞어 써요."],
+  costcap:["오토스케일 한도", "오토스케일링이 늘릴 수 있는 서버 수의 최댓값이에요. 버그나 공격 때문에 요금이 끝없이 늘지 않게 해요.", "카드 사용 한도와 같아요. 폭주하는 요금은 막지만, 원하던 결제도 막을 수 있어요.", "한도가 있으면 스크레이퍼가 부하를 올려도 오토스케일링은 서버를 최대 2대까지만 늘려요.", "모든 오토스케일링 그룹에 최대 크기를 정하고, 예산 알림을 걸고, 스크레이퍼는 입구에서 막아요. 뜻밖의 클라우드 요금은 오토스케일링이 순순히 따라간 루프나 봇에서 나오는 경우가 많아요."],
+  observ:["지표, 로그, 트레이스", "돌아가는 시스템 안을 보는 세 가지 방법이에요. 지표는 시간에 따른 숫자, 로그는 일어난 일의 기록, 트레이스는 요청 하나를 따라가는 거예요.", "자동차 계기판(지표), 운행 기록 장치(로그), 엔진 소리 하나를 따라가는 정비사(트레이스)와 같아요.", "여기서는 깜깜한 채로 시작해요. 지표는 부하와 차트를, 로그는 서버가 쓰러진 이유를 보여 주고, 알림은 호출기로 알려 줘요.", "지표는 Prometheus와 Grafana, 로그는 Loki나 ELK, 셋 다 OpenTelemetry를 많이 써요. 필요해지기 전에 모아 둬요. 이미 지나간 장애에 로그를 더할 수는 없어요."],
+  alerting:["알림(알러팅)", "지표를 지켜보다가 예를 들어 오류가 5분 동안 2%를 넘으면 사람을 호출하는 규칙이에요.", "화재 경보기와 같아요. 천장을 지켜볼 필요 없이 경보가 알려 줘요.", "알림이 있으면 서버가 쓰러지거나 돌아올 때 호출기가 알려 줘요. 없으면 사용자를 보고서야 알아요.", "원인 하나하나보다 사용자가 느끼는 증상(오류, 지연)에 알림을 걸어요. 알림이 너무 많으면 다들 무시해요(알림 피로). 알림마다 대응 절차서(런북)를 붙여요."],
+  memleak:["메모리 누수", "프로그램이 더는 필요 없는 메모리를 놓지 않아서, 메모리 사용이 계속 늘다가 바닥나 쓰러지는 버그예요.", "마개가 반쯤 걸린 세면대와 같아요. 천천히 차다가 넘쳐요.", "서버마다 메모리가 찰수록 느려지다가 OutOfMemoryError로 쓰러지고 다시 켜져요. 서버를 늘리거나 재시작하면 시간만 벌어요.", "흔한 원인은 크기 제한 없는 캐시, 지우지 않은 리스너, 계속 커지는 전역 목록이에요. 힙 덤프와 프로파일러로 찾아요. 정기 재시작은 임시방편이지 해결책이 아니에요."],
+  credstuff:["크리덴셜 스터핑", "다른 사이트에서 유출된 아이디와 비밀번호 쌍을, 사람들이 재사용했기를 바라며 시도하는 공격이에요. 봇이 시도를 수천 개 IP에 흩어요.", "주운 열쇠 꾸러미의 열쇠를 거리의 모든 문에 꽂아 보는 도둑과 같아요.", "시도마다 느린 비밀번호 해시가 돌아서, 보통 요청 6건만큼 CPU를 써요. 공격이 흩어져 있어서 IP 리미터는 절반만 막아요.", "계정별 속도 제한과 잠금, 유출 비밀번호 검사, 봇 탐지, CAPTCHA, 다중 인증으로 막아요. 로그인 실패율을 지켜봐요."],
+  pwhash:["비밀번호 해싱", "비밀번호를 느리고 솔트를 친 해시(bcrypt, scrypt, Argon2)로 저장해서, DB를 훔쳐도 비밀번호로 되돌릴 수 없게 하는 거예요.", "돌리는 데 1초 걸리는 자물쇠와 같아요. 주인에겐 괜찮지만, 열쇠 백만 개를 든 도둑에겐 고역이에요.", "비밀번호 확인은 일부러 느려서, 로그인 시도마다 보통 요청 6건만큼 서버 CPU를 써요.", "평문이나 MD5, SHA-1 같은 빠른 해시로 저장하면 안 돼요. 확인 한 번에 100ms쯤 걸리게 비용을 맞춰요. 해독을 막는 그 느림 때문에 로그인 폭주가 비싸져요."],
+  sessjwt:["세션과 JWT", "세션은 무작위 ID이고 내용은 서버(주로 DB)에 있어요. JWT는 내용을 직접 담은 서명된 토큰이라, 서버는 서명만 확인해요.", "외투 보관표(외투는 가게에 있음)와 서명된 편지(편지가 내가 누군지 말함)의 차이와 같아요.", "세션이면 요청마다 DB에서 자기를 찾아요(여기서는 DB 성능의 20%). JWT는 찾지 않지만, 도난당한 토큰 하나만 따로 취소할 수 없어요.", "JWT는 공유 저장소 없이 여러 서비스가 신원을 확인할 때 좋아요. 수명을 몇 분으로 짧게 하고 리프레시 토큰을 쓰거나, 차단 목록을 두는데 그러면 조회가 다시 생겨요. 세션이 폐기하기는 더 쉬워요."],
+  revoke:["토큰 폐기", "발급한 로그인 토큰을 만료 전에 못 쓰게 만드는 거예요. 유출됐을 때 같은 경우예요.", "열쇠를 도둑맞은 뒤 자물쇠를 바꾸는 것과 같아요.", "세션이면 도난당한 것만 바로 지워요. JWT면 서명 키를 바꿔야 해서 모든 사용자가 로그아웃되고, 한꺼번에 느린 로그인을 다시 거쳐요.", "토큰 수명이 짧으면 피해가 줄어요. 유출이 없을 때는 옛 키와 새 키가 잠시 같이 통하게 겹쳐서 바꿔요. 토큰이나 비밀번호를 로그에 절대 남기지 마세요."],
 },
 };
 
@@ -2453,6 +3060,7 @@ prog.stars = prog.stars && typeof prog.stars === 'object' ? prog.stars : {};
 const saveProg = () => store.set('bt.v1', JSON.stringify(prog));
 
 // ---------------- state ----------------
+let rp = null; // replay: { list:[[t, kind, arg]] } re-applied to a fresh run of the same incident
 let S = null, running = false, speed = 1, sel = null, hover = null, shownPM = false, modalKind = null, pmAt = 0, menuResume = false, termBack = false, lastBuy = -1e9, lastBuySel = null;
 const isSb = () => S && S.level.id === 'sandbox';
 // v9 modes. make() rebuilds the current game from scratch (Try again / Start fresh)
@@ -2475,6 +3083,8 @@ function startOncall(){ oc.seed = (Math.random() * 4294967296) >>> 0; if (Q.has(
 function startChallenge(id, ch){ make = () => BT.newGame(BT.challengeLevel(id, ch)); startLevel(id, true, make()); }
 
 // ---------------- title ----------------
+// story mode: incidents are grouped into seasons of one growing company
+const SEASON_AT = { intro:'s1', exam:'s2', shard:'s3', search:'s4', sandbox:'free' };
 function renderTitle(){
   $('#tTitle').innerHTML = `<span>${esc(t('big1'))}</span><span>${esc(t('big2'))}</span>`;
   $('#tLang').textContent = t('langOther');
@@ -2483,6 +3093,7 @@ function renderTitle(){
     const sb = L.id === 'sandbox', prev = BT.LEVELS[i - 1];
     const open = sb || i <= 1 || (prev && (prog.stars[prev.id] || 0) >= 1) || (prog.stars[L.id] || 0) > 0 || Q.has('all');
     const st = prog.stars[L.id] || 0, li = document.createElement('li');
+    if (SEASON_AT[L.id]) { const h = document.createElement('li'); h.className = 'season'; h.innerHTML = `<span class="ss-t">${esc(t('ss_' + SEASON_AT[L.id]))}</span><span class="ss-d">${esc(t('ssd_' + SEASON_AT[L.id]))}</span>`; list.appendChild(h); }
     li.innerHTML = `<button class="lvl-row${L.tutorial ? ' tut' : ''}" type="button" data-level="${L.id}" ${open ? '' : 'disabled'}>
       <span class="lvl-n">${lvlNum(L.id)}</span>
       <span class="lvl-t">${esc(t('L_' + L.id + '_t'))}</span>
@@ -2520,13 +3131,15 @@ function setLang(l){
   if (!$('#title').hidden) renderTitle();
   if (S) { renderMission(); renderInsp(true); renderClient(true); renderSb(); syncToolbar(); drawCharts(true); }
   if (modalKind === 'brief') showBriefing(); else if (modalKind === 'pm') showPostmortem(); else if (modalKind === 'menu') showMenu();
+  if (lbOn() && $('#lbList') && S && S.level.id === 'daily') lbFill(S.day || dayNum());
 }
 
 // ---------------- level lifecycle ----------------
 function startLevel(id, brief = true, S0){
+  rp = null;
   if (!S0) make = () => BT.newGame(id);
   S = S0 || BT.newGame(id); running = false; sel = null; hover = null; shownPM = false; pmAt = 0; termBack = false; chartLen = -1;
-  dots.length = 0; marks.length = 0; for (const k in spawnAcc) delete spawnAcc[k]; for (const k in fx) delete fx[k]; edgeSig = ''; S.prep = [];
+  dots.length = 0; marks.length = 0; for (const k in spawnAcc) delete spawnAcc[k]; for (const k in fx) delete fx[k]; edgeSig = ''; S.prep = []; S.rec = [];
   $('#pager').innerHTML = ''; hideSheet();
   $('#title').hidden = true; $('#game').hidden = false;
   const i = levelIdx(id);
@@ -2575,7 +3188,8 @@ function updateHud(){
   else cd.hidden = true;
   const rb = $('#btnRb'), rbOn = BT.canRollback(S) && !S.over; rb.hidden = !rbOn; if (rbOn) rb.textContent = t('rollback');
   // phone live strip
-  $('#strip').innerHTML = `<span>p99 ${h ? esc(fmtMs(h.p99)) : '–'}</span><span>${esc(t('s_err'))} ${h ? Math.round(h.err * 100) : 0}%</span><span>${esc(fmt$(S.money))}</span>`;
+  const blS = S.level.blind && !S.metrics;
+  $('#strip').innerHTML = `<span>p99 ${h && !blS ? esc(fmtMs(h.p99)) : '–'}</span><span>${esc(t('s_err'))} ${h && !blS ? Math.round(h.err * 100) + '%' : '–'}</span><span>${esc(fmt$(S.money))}</span>`;
   const side = $('.side'); side.classList.toggle('more', side.scrollHeight > side.clientHeight + side.scrollTop + 4);
   updateCoach();
 }
@@ -2594,7 +3208,7 @@ function updateCoach(){
     for (const k of BT.SLOTS) { const c = S.comps[k]; if (!c) continue; if (c.state === 'down' && !down) down = k; if (k !== 'wk' && (c.util || 0) > wu) { wu = c.util; worst = k; } }
     // servers that only wait on a busy database are not the problem: point at the database
     if (worst && BT.SLOT_TYPE[worst] === 'server') for (const k of ['db', 'db2']) { const c = S.comps[k]; if (c && c.state === 'up' && (c.util || 0) > 0.9) { worst = k; wu = c.util; break; } }
-    msg = down ? t('co_down', { c: compName(down) }) : wu > 0.9 ? t('co_hot', { c: compName(worst), u: Math.round(wu * 100) }) : t('co_ok');
+    msg = S.level.blind && !S.metrics ? t('co_blind') : down ? t('co_down', { c: compName(down) }) : wu > 0.9 ? t('co_hot', { c: compName(worst), u: Math.round(wu * 100) }) : t('co_ok');
   }
   el.hidden = false; lastCoach = msg; if (el.textContent !== msg) el.textContent = msg;
 }
@@ -2607,7 +3221,7 @@ function renderMission(){
     ['★', t(gk(L, 'goal1'), { a: (L.goal[0] * 100) + '%' })],
     ['★★', t(gk(L, 'goal2'), { b: (L.goal[1] * 100) + '%' })],
     ['★★★', t('goal3', { m: fmt$(L.moneyGoal) })],
-    ...(L.job ? [['!', t('goalJob', { c: clockStr(L.clock, L.job.due) })]] : []),
+    ...(L.job ? [['!', t('goalJob', { c: clockStr(L.clock, L.job.due) })]] : []), ...extraGoal(L),
   ].map(([s, x], i) => `<li data-g="${i}"><span class="s" aria-hidden="true">${s}</span><span>${esc(x)}<span class="gok"> ✓ <span class="sr-only">${esc(t('goalMet'))}</span></span></span></li>`).join('');
   const meter = $('#servedMeter');
   meter.querySelectorAll('.mark').forEach(e => e.remove());
@@ -2626,15 +3240,29 @@ function updateMission(){
   const ne = $('#kvNet'); ne.textContent = isSb() ? '∞' : (net >= 0 ? '+' : '−') + '$' + Math.abs(net).toFixed(1) + '/s';
   ne.style.color = !isSb() && net < 0 && S.started ? 'var(--bad-ink)' : '';
   $('#kvLeft').textContent = isSb() ? '∞' : mmss(Math.max(0, L.dur - S.t));
-  { const xk = $('#kvXk'), xv = $('#kvX'), on = !!(L.ws || L.job || L.geo); xk.hidden = xv.hidden = !on;
-    if (on) { xk.textContent = t(L.ws ? 'k_online' : L.job ? 'k_job' : 'k_far');
+  { const xk = $('#kvXk'), xv = $('#kvX'), on = !!(L.ws || L.job || L.geo || L.scan || L.sla || L.pay || L.chain || L.mig || L.moneyMid || L.tokLeak); xk.hidden = xv.hidden = !on;
+    if (on && (L.chain || L.mig || L.moneyMid || L.tokLeak)) {
+      if (L.chain) { const eff = id => S['fb_' + id] ? Math.min(S.svcW[id] || 0, BT.FB_T) : S.svcW[id] || 0; let worst = null; for (const id of BT.CHAIN) if (!worst || eff(id) > eff(worst)) worst = id; const w = eff(worst);
+        xk.textContent = t('k_svc'); xv.textContent = !S.tracing ? t('svc_hidden') : t('svc_' + worst) + ' ' + Math.round(w * 1000).toLocaleString() + ' ms'; xv.style.color = S.tracing && w > 0.3 ? 'var(--bad-ink)' : ''; }
+      else if (L.mig) { const m = L.mig, lock = !S.expand && S.t >= m.t0 && S.t < m.t0 + m.lock, bf = S.expand && S.t >= m.t0 && S.t < m.t0 + m.backfill;
+        xk.textContent = t('k_mig'); xv.textContent = S.t < m.t0 ? t('mig_wait') : lock ? t('mig_lock') : bf ? t('mig_bf') : t('mig_done'); xv.style.color = lock ? 'var(--bad-ink)' : ''; }
+      else if (L.moneyMid) { xk.textContent = t('k_spend'); xv.textContent = '$' + (S.upkeepNow || 0).toFixed(1) + '/s'; xv.style.color = ''; }
+      else { const on2 = S.leakT != null && !S.revoke; xk.textContent = t('k_exfil'); xv.textContent = S.stat.exfilT > 0 ? t('exfil_s', { s: Math.round(S.stat.exfilT) }) : t('exfil_none'); xv.style.color = on2 ? 'var(--bad-ink)' : ''; }
+    } else if (on && (L.scan || L.sla || L.pay)) {
+      // v10 extra rows: index state, order lag, payment API time
+      if (L.scan) { const p = S.index ? Math.min(1, (S.t - S.idxT) / BT.IDX_BUILD) : 0; xk.textContent = t('k_idx'); xv.textContent = !S.index ? t('idx_none') : p >= 1 ? t('idx_ok') : t('idx_build', { p: Math.floor(p * 100) + '%' }); xv.style.color = S.index ? '' : 'var(--bad-ink)'; }
+      else if (L.sla) { xk.textContent = t('k_lag'); xv.textContent = (S.lag || 0).toFixed(1) + ' s / ' + L.sla + ' s'; xv.style.color = S.lag > L.sla ? 'var(--bad-ink)' : ''; }
+      else { xk.textContent = t('k_pay'); xv.textContent = Math.round((S.payW || 0.06) * 1000).toLocaleString() + ' ms'; xv.style.color = S.payW > 1 ? 'var(--bad-ink)' : ''; }
+    } else if (on) { xk.textContent = t(L.ws ? 'k_online' : L.job ? 'k_job' : 'k_far');
       const wsMax = S.started ? S.wsCap : BT.SERVERS.filter(k => S.comps[k]).reduce((a, k) => a + BT.CONN[S.comps[k].lvl], 0);
       xv.textContent = L.ws ? fmtK(S.wsU || BT.kf(L.ws.users, 0)) + ' / ' + fmtK(wsMax || 0) : L.job ? (BT.jobLate(S) && (S.jobDoneT != null || S.t >= L.job.due) ? t('w_late') : Math.floor(Math.min(1, S.jobDone / L.job.units) * 100) + '% · ' + clockStr(L.clock, L.job.due)) : Math.round((S.farF || BT.kf(L.geo.far, S.t)) * 100) + '%';
       xv.style.color = L.ws && S.wsU > S.wsCap ? 'var(--bad-ink)' : L.job && BT.jobLate(S) && (S.jobDoneT != null || S.t >= L.job.due) ? 'var(--bad-ink)' : ''; } }
   if (!isSb()) {
     const lis = document.querySelectorAll('#goalList li');
-    const late = !!L.job && (S.jobDoneT == null ? S.t >= L.job.due : S.jobDoneT > L.job.due);
-    const met = [sv >= L.goal[0], sv >= L.goal[1] && !late, sv >= L.goal[1] && !late && S.money >= L.moneyGoal, !!L.job && S.jobDoneT != null && !late];
+    const late = (!!L.job && (S.jobDoneT == null ? S.t >= L.job.due : S.jobDoneT > L.job.due)) || BT.lagLate(S);
+    const xOk = L.sla ? !BT.lagLate(S) : L.moneyMid ? S.money >= L.moneyMid : L.tokLeak ? S.stat.exfilT <= 8 : L.leak ? !!(S.leakfix && S.t - S.leakfixT >= BT.LEAKFIX_T) : true;
+    const two = sv >= L.goal[1] && !late && xOk;
+    const met = [sv >= L.goal[0], two, two && xOk && S.money >= L.moneyGoal, L.job ? S.jobDoneT != null && !late : xOk];
     lis.forEach((li, i) => li.classList.toggle('met', S.tot.success + S.tot.lost > 0 && met[i]));
   }
 }
@@ -2691,9 +3319,9 @@ function renderInspNow(force){
       <dl class="kv"><dt>${esc(t('k_size'))}</dt><dd>${esc(t('size' + c.lvl))}</dd>
         <dt>${esc(t('k_load'))}</dt><dd id="iv-load"></dd>${qrow}${extra}
         <dt id="iv-rebootK" hidden>${esc(t('k_reboot'))}</dt><dd id="iv-reboot" hidden></dd>
-        <dt>${esc(t('k_upkeep'))}</dt><dd>$${+(T.upkeep[c.lvl] * (c.auto ? BT.AUTO_RATE : 1)).toFixed(2)}/s</dd></dl>
+        <dt>${esc(t('k_upkeep'))}</dt><dd>$${+(T.upkeep[c.lvl] * BT.upMul(S, c)).toFixed(2)}/s</dd></dl>
       <div class="loadbar" aria-hidden="true"><i id="iv-bar"></i></div>
-      ${lbNote}${c.auto ? `<p class="note">${esc(t('autoNote'))}</p>` : ''}${c.type === 'standby' ? `<p class="note">${esc(t('stbyNote'))}</p>` : ''}${S.level.zones && BT.zoneC(c) ? `<p class="desc">${esc(t('zoneNote', { z: BT.zoneC(c) }))}</p>` : ''}
+      ${lbNote}${c.auto ? `<p class="note">${esc(t(S.spot ? 'spotNote' : 'autoNote'))}</p>` : c.res ? `<p class="note">${esc(t('resNote'))}</p>` : ''}${c.type === 'standby' ? `<p class="note">${esc(t('stbyNote'))}</p>` : ''}${S.level.zones && BT.zoneC(c) ? `<p class="desc">${esc(t('zoneNote', { z: BT.zoneC(c) }))}</p>` : ''}
       <div class="acts">${upBtn}${rmBtn}</div>${c.dark ? `<p class="note">${esc(t('zoneNoPower'))}</p>` : ''}
       ${up != null && S.started ? `<p class="note">${esc(t('upgradeReboot', { s: T.boot }))}${type === 'lb' ? ' ' + esc(t('lbUpNote')) : ''}</p>` : ''}
       ${sel === 'db' ? `<p class="desc">${esc(t('cantRemoveDb'))}</p>` : ''}
@@ -2705,6 +3333,7 @@ function renderInspNow(force){
 function updateInspLive(){
   const c = sel && S.comps[sel]; if (!c) return;
   const T = BT.TYPES[c.type], set = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  if (S.level.blind && !S.metrics) { for (const id of ['iv-load', 'iv-q', 'iv-lat', 'iv-pool']) set(id, '?'); return; } // no metrics: nothing to read
   const unit = ['db', 'replica', 'shard', 'standby'].includes(c.type) ? t('u_units') : c.type === 'queue' ? t('u_w') : t('u_req');
   set('iv-load', `${fmtN(c.inR)} / ${fmtN(T.cap[c.lvl])} ${unit}`);
   set('iv-q', fmtN(c.qLen || 0)); set('iv-lat', fmtMs(c.W || T.base));
@@ -2723,7 +3352,7 @@ let clientSig = '';
 function polRow(k){
   const on = !!S[k], sb = isSb(), price = BT.POLICY[k].price, can = BT.canPolicy(S, k);
   let chip = `<span class="chip ${on ? 'up' : 'boot'}">${esc(t(on ? 'polOn' : 'polOff'))}</span>`;
-  if (k === 'breaker' && on) chip = `<span class="chip ${S.brk === 'closed' ? 'up' : S.brk === 'open' ? 'down' : 'boot'}">${esc(t('brk_' + S.brk))}</span>`;
+  if (k === 'breaker' && on) { const st = S.level.pay ? S.pbrk : S.brk; chip = `<span class="chip ${st === 'closed' ? 'up' : st === 'open' ? 'down' : 'boot'}">${esc(t('brk_' + st))}</span>`; }
   let btn = '';
   if (k === 'shardkey') {
     chip = `<span class="chip up">${esc(t(on ? 'sk_user' : 'sk_course'))}</span>`;
@@ -2731,7 +3360,8 @@ function polRow(k){
   } else if (k === 'ttl') {
     chip = `<span class="chip up">${esc(t(on ? 'ttl_short' : 'ttl_long'))}</span>`;
     btn = `<button class="btn wide" type="button" data-act="pol:ttl">${esc(t('ttlUse', { k: t(on ? 'ttl_long' : 'ttl_short') }))}</button>`;
-  } else if (k === 'degrade') btn = `<button class="btn wide" type="button" data-act="pol:degrade">${esc(t(on ? 'degTurnOff' : 'degTurnOn'))}</button>`;
+  } else if (k === 'jwt' || k === 'spot' || k === 'asmax') btn = can || sb ? `<button class="btn wide" type="button" data-act="pol:${k}">${esc(t(on ? 'polTurnOff' : 'polTurnOn'))}</button>` : `<p class="note">${esc(t('polLocked'))}</p>`;
+  else if (k === 'degrade') btn = `<button class="btn wide" type="button" data-act="pol:degrade">${esc(t(on ? 'degTurnOff' : 'degTurnOn'))}</button>`;
   else if (k === 'canary' && !on && S.deployed) btn = `<p class="note">${esc(t('canaryLate'))}</p>`;
   else if (!on) btn = `<button class="btn wide" type="button" data-act="pol:${k}" ${can || sb ? '' : 'disabled'}>${esc(price > 0 && !sb ? t('polBuy', { p: fmt$(price) }) : t('polFree'))}</button>`;
   return `<div class="pol" data-pol="${k}"><div class="insp-head"><strong>${esc(t('pol_' + k))}</strong>${chip}</div>
@@ -2741,10 +3371,11 @@ function renderClient(force){ keepFocus($('#clientCard'), () => renderClientNow(
 function renderClientNow(force){
   const L = S.level, nw = L.newPolicies || [], pols = (L.policies || ['backoff']).slice().sort((a, b) => nw.includes(b) - nw.includes(a)); // new tools first
   const rbLeft = S.rbT != null ? Math.ceil(S.rbT - S.t) : -1, canRb = BT.canRollback(S);
-  const sig = [pols.map(k => [S[k] ? 1 : 0, BT.canPolicy(S, k) ? 1 : 0]).join(), S.brk, S.deployed, rbLeft, canRb, S.rolledBack, isSb(), lang].join('|');
+  const sig = [pols.map(k => [S[k] ? 1 : 0, BT.canPolicy(S, k) ? 1 : 0]).join(), S.brk, S.pbrk, BT.SERVERS.some(k => S.comps[k] && S.comps[k].bug), S.deployed, rbLeft, canRb, S.rolledBack, isSb(), lang].join('|');
   if (!force && sig === clientSig) return; clientSig = sig;
   let rb = '';
-  if (L.deploy) {
+  if (L.mig && S.deployed && !S.expand && BT.SERVERS.some(k => S.comps[k] && S.comps[k].bug)) rb = `<p class="note bad">${esc(t('rbSchema'))}</p>`;
+  else if (L.deploy || L.mig) {
     if (rbLeft >= 0) rb = `<p class="note">${esc(t('rbRunning', { s: rbLeft }))}</p>`;
     else if (canRb) rb = `<p class="note bad">${esc(t('rbHint'))}</p><div class="acts"><button class="btn primary wide" type="button" data-act="rollback">${esc(t('rollback'))}</button></div>`;
     else if (S.rolledBack) rb = `<p class="note">${esc(t('rbDoneTxt'))}</p>`;
@@ -2760,7 +3391,7 @@ function renderSb(){
     <div class="sb-row"><label for="sbWrite">${esc(t('sbWrite'))}</label><output id="oWrite">${Math.round(sb.write * 100)}%</output><input id="sbWrite" type="range" min="0" max="100" step="5" value="${Math.round(sb.write * 100)}"></div>
     <div class="sb-row"><label for="sbBot">${esc(t('sbBot'))}</label><output id="oBot">${Math.round(sb.bot * 100)}%</output><input id="sbBot" type="range" min="0" max="95" step="5" value="${Math.round(sb.bot * 100)}"></div>
     <label class="sb-check"><input id="sbLock" type="checkbox" ${sb.lock ? 'checked' : ''}>${esc(t('sbLock'))}</label>
-    <div class="sb-btns"><button class="btn" type="button" data-act="sbSpike">${esc(t('sbSpike'))}</button><button class="btn" type="button" data-act="sbChaos">${esc(t('sbChaos'))}</button><button class="btn" type="button" data-act="sbFlush" style="grid-column:1 / span 2">${esc(t('sbFlush'))}</button></div>`;
+    <div class="sb-btns"><button class="btn" type="button" data-act="sbSpike">${esc(t('sbSpike'))}</button><button class="btn" type="button" data-act="sbChaos">${esc(t('sbChaos'))}</button><button class="btn" type="button" data-act="sbFlush" style="grid-column:1 / span 2">${esc(t('sbFlush'))}</button><button class="btn" type="button" data-act="sbShare" style="grid-column:1 / span 2">${esc(t('sbShare'))}</button></div><p class="note" id="sbShareOut" hidden></p>`;
 }
 document.addEventListener('input', e => {
   if (!S || !S.sb) return;
@@ -2794,14 +3425,15 @@ function peakText(L){
   const pk = (Math.max(...(L.traffic || [[0, 0]]).map(x => x[1])) + Math.max(0, ...(L.bots || [[0, 0]]).map(x => x[1]))) * (L.crowd || 1);
   return '~' + fmtK(pk) + ' ' + t('u_req');
 }
+function extraGoal(L){ return L.sla ? [['!', t('goalLag', { s: L.sla })]] : L.moneyMid ? [['!', t('goalBill', { m: fmt$(L.moneyMid) })]] : L.tokLeak ? [['!', t('goalExfil')]] : L.leak ? [['!', t('goalLeak')]] : []; }
 function goalsHTML(L){
-  return `<ol class="tk-goals"><li><span class="s">★</span><span>${esc(t(gk(L, 'goal1'), { a:L.goal[0] * 100 + '%' }))}</span></li><li><span class="s">★★</span><span>${esc(t(gk(L, 'goal2'), { b:L.goal[1] * 100 + '%' }))}</span></li><li><span class="s">★★★</span><span>${esc(t('goal3', { m:fmt$(L.moneyGoal) }))}</span></li>${L.job ? `<li><span class="s">!</span><span>${esc(t('goalJob', { c: clockStr(L.clock, L.job.due) }))}</span></li>` : ''}</ol>`;
+  return `<ol class="tk-goals"><li><span class="s">★</span><span>${esc(t(gk(L, 'goal1'), { a:L.goal[0] * 100 + '%' }))}</span></li><li><span class="s">★★</span><span>${esc(t(gk(L, 'goal2'), { b:L.goal[1] * 100 + '%' }))}</span></li><li><span class="s">★★★</span><span>${esc(t('goal3', { m:fmt$(L.moneyGoal) }))}</span></li>${L.job ? `<li><span class="s">!</span><span>${esc(t('goalJob', { c: clockStr(L.clock, L.job.due) }))}</span></li>` : ''}${extraGoal(L).map(([a, b]) => `<li><span class="s">${a}</span><span>${esc(b)}</span></li>`).join('')}</ol>`;
 }
 function showBriefing(){
   const L = S.level, n = lvlNum(L.id);
   modal(`<div class="tk-head"><span>${esc(t('ticket'))} · BT-${n}</span><span class="tk-pri">P1</span></div>
     <h2 id="mTitle">${esc(modeTitle())}</h2>${L.ch ? `<p class="ch-banner">${esc(t('chOn', { c: t('ch_' + L.ch) }))}</p>` : ''}
-    <p class="tk-story">${esc(t('L_' + L.id + '_story'))}</p>
+    ${!L.gen && STR.en['br_' + L.id] ? `<p class="tk-bridge">${esc(t('br_' + L.id))}</p>` : ''}<p class="tk-story">${esc(t('L_' + L.id + '_story'))}</p>
     <dl class="tk-grid"><div><dt>${esc(t('when'))}</dt><dd>${clockStr(L.clock, 0)}</dd></div><div><dt>${esc(t('peak'))}</dt><dd>${esc(peakText(L))}</dd></div><div><dt>${esc(t('budget'))}</dt><dd>${fmt$(L.money)}</dd></div></dl>
     ${L.newSlots || L.newPolicies ? `<h3>${esc(t('newTitle'))}</h3><ul class="tk-new">${(L.newSlots || []).filter(ty => !(L.ch === 'nocache' && ty === 'cache')).map(ty => `<li><strong>${esc(t('n_' + ty))}</strong><span>${esc(t('d_' + ty))}</span>${chipHTML(TYPE_TERM[ty])}</li>`).join('')}${(L.newPolicies || []).map(k => `<li><strong>${esc(t('pol_' + k))}</strong><span>${esc(t('pold_' + k))}</span>${POL_TERM[k] ? chipHTML(POL_TERM[k]) : ''}</li>`).join('')}</ul>` : ''}
     ${L.gen ? `<h3>${esc(t('threatsTitle'))}</h3><ul class="th-list">${L.threats.map(k => `<li><strong>${esc(t('th_' + k))}</strong><span>${esc(t('thd_' + k))}</span>${chipHTML(TH_TERM[k])}</li>`).join('')}</ul>` : ''}
@@ -2819,7 +3451,8 @@ function chBriefHTML(L){
 function pickEvents(log){
   const want = { n_live:3, n_launch:3, jobStart:3, jobDone:3, jobDoneLate:3, jobLate:3, prioOn:1, prioOff:0, n_rush:3, n_notice:3, n_menu:3, n_photo:3, n_open:3, n_sale:3, n_wave:3, n_attack:3, n_evade:3, n_spike:2, cacheRestart:3, crash:2, bankrupt:3, retry:1, low:1, overload:0, recover:0,
     n_exam:3, n_slow:3, n_slowEnd:2, deploy:3, deployCanary:3, autoRollback:3, rbStart:2, rbDone:2, brkOpen:2, brkClose:1, scaleOut:1, scaleIn:0, n_drop:3, n_bots:3, degradeOn:1, degradeOff:0,
-    n_deadline:3, n_regrade:3, stampede:3, staleWarn:1, ttlShort:1, ttlLong:0, zoneDown:3, zoneUp:2, failover:3 };
+    n_deadline:3, n_regrade:3, stampede:3, staleWarn:1, ttlShort:1, ttlLong:0, zoneDown:3, zoneUp:2, failover:3,
+    n_payslow:3, n_payok:2, n_poison:3, n_svcslow:3, n_busy:2, n_scraper:3, n_stuff:3, tokenLeak:3, revokeDone:3, rotateKey:3, migStart:3, release:3, fixForward:2, flagOff:3, bgBack:3, bgStuck:3, spotWarn:2, spotReclaim:3, leakfixStart:2, leakfixDone:3, idxDone:2, nfixDone:2, pbrkOpen:2, pbrkClose:1 };
   const seen = new Set(), list = [];
   for (const e of log) {
     if (!(e.k in want)) continue;
@@ -2842,13 +3475,13 @@ function showPostmortem(){
   const L = S.level, g = BT.grade(S), n = lvlNum(L.id);
   if (!isSb() && S.over && !L.gen && !L.ch) { if (g.stars > (prog.stars[L.id] || 0)) { prog.stars[L.id] = g.stars; saveProg(); } }
   const md = fresh ? recordMode(g) : (S.modeRes || {}); if (fresh) S.modeRes = md;
-  const res = S.over === 'bankrupt' ? ['bad', 'r_bankrupt'] : g.stars >= 2 ? ['good', 'r_survived'] : g.stars === 1 ? ['warn', 'r_partial'] : ['bad', 'r_outage'];
+  const res = S.over === 'bankrupt' ? ['bad', 'r_bankrupt'] : g.stars >= 2 ? ['good', 'r_survived'] : g.stars === 1 ? ['warn', 'r_partial'] : L.tokLeak && g.served >= L.goal[0] ? ['bad', 'r_breach'] : L.sla && g.served >= L.goal[0] ? ['bad', 'r_late'] : ['bad', 'r_outage'];
   const causes = BT.diagnose(S), ev = pickEvents(S.log);
   let miss = '';
   if (S.over !== 'bankrupt' && !isSb()) { const v = fmtPct(g.served);
-    if (g.stars === 0) miss = t(gk(L, 'miss0'), { a:L.goal[0] * 100 + '%', v }); else if (g.stars === 1) miss = BT.jobLate(S) ? t('missJob', { c: clockStr(L.clock, L.job.due) }) : t(gk(L, 'miss1'), { b:L.goal[1] * 100 + '%', v }); else if (g.stars === 2) miss = t('miss2', { m:fmt$(L.moneyGoal), v:fmt$(g.money) }); }
+    if (L.tokLeak && S.stat.exfilT > 30 && g.served >= L.goal[0]) miss = t('missExfil0', { s: Math.round(S.stat.exfilT) }); else if (g.stars === 1 && L.tokLeak && S.stat.exfilT > 8 && g.served >= L.goal[1]) miss = t('missExfil', { s: Math.round(S.stat.exfilT) }); else if (L.moneyMid && g.stars === 1 && g.served >= L.goal[1]) miss = t('missBill', { m: fmt$(L.moneyMid), v: fmt$(g.money) }); else if (L.leak && g.stars === 1 && g.served >= L.goal[1]) miss = t('missLeak'); else if (L.sla && S.lagOver > 30 && g.served >= L.goal[0]) miss = t('missLag0', { s: L.sla }); else if (g.stars === 0) miss = t(gk(L, 'miss0'), { a:L.goal[0] * 100 + '%', v }); else if (g.stars === 1 && BT.lagLate(S)) miss = t('missLag', { s: L.sla }); else if (g.stars === 1) miss = BT.jobLate(S) ? t('missJob', { c: clockStr(L.clock, L.job.due) }) : t(gk(L, 'miss1'), { b:L.goal[1] * 100 + '%', v }); else if (g.stars === 2) miss = t('miss2', { m:fmt$(L.moneyGoal), v:fmt$(g.money) }); }
   if (fresh) { checkAch(g); sfx(g.stars >= 2 ? 'win' : 'lose'); for (let i = 0; i < g.stars; i++) setTimeout(() => sfx('star' + i), 300 + i * 350); tutEnd(); }
-  const byMsg = L.tutorial && g.stars >= 1 ? t('tu_done') : S.over === 'bankrupt' ? t('by_bankrupt') : g.stars === 1 && BT.jobLate(S) ? t('by_jobLate') : g.stars === 2 && g.served >= L.goal[1] ? t('by_money') : g.stars >= 2 ? t('by_win') : g.stars === 1 ? t('by_partial') : t('by_lose');
+  const byMsg = L.tutorial && g.stars >= 1 ? t('tu_done') : S.over === 'bankrupt' ? t('by_bankrupt') : L.tokLeak && S.stat.exfilT > 8 && g.stars <= 1 && g.served >= L.goal[0] ? t('by_exfil') : L.sla && S.lagOver > 30 && g.served >= L.goal[0] ? t('by_lag0') : g.stars === 1 && BT.lagLate(S) ? t('by_lag') : g.stars === 1 && BT.jobLate(S) ? t('by_jobLate') : g.stars === 2 && g.served >= L.goal[1] ? t('by_money') : g.stars >= 2 ? t('by_win') : g.stars === 1 ? t('by_partial') : t('by_lose');
   const nextL = L.gen ? null : BT.LEVELS[levelIdx(L.id) + 1], showNext = g.stars >= 1 && nextL && nextL.id !== 'sandbox';
   const badK = { jobLate:1, jobDoneLate:1, crash:1, bankrupt:1, cacheRestart:1, n_evade:1, deploy:1, n_slow:1, brkOpen:1, stampede:1, staleWarn:1, zoneDown:1 };
   modal(`<div class="tk-head"><span>${esc(t('pmTitle'))} · BT-${n}</span><span>${clockStr(L.clock, S.t)}</span></div>
@@ -2869,16 +3502,37 @@ function showPostmortem(){
       <div><dt>${esc(t('k_upkeep'))}</dt><dd>${fmt$(S.tot.upkeep)}</dd></div>
     </dl>
     <h3>${esc(t('whatBroke'))}</h3>
-    ${causes.map(c => `<div class="cause"><p>${esc(t('c_' + c))}</p><p>${esc(t(c === 'clean' && g.stars === 3 ? 't_clean3' : 't_' + c))}</p></div>`).join('')}
+    ${causes.map(c => `<div class="cause"><p>${esc(t('c_' + c, { s: Math.round(S.stat.exfilT || 0) }))}</p><p>${esc(t(c === 'clean' && g.stars === 3 ? 't_clean3' : 't_' + c))}</p></div>`).join('')}
     <h3>${esc(t('timeline'))}</h3>
     ${ev.length ? `<ol class="tl">${ev.map(e => `<li class="${badK[e.k] ? 'bad' : ''}"><time>${clockStr(L.clock, e.t)}</time><span>${esc(t('ev_' + e.k, { c: e.slots ? e.slots.map(compName).join(', ') : '' }))}</span></li>`).join('')}</ol>` : `<p class="muted">${esc(t('noEvents'))}</p>`}
     ${L.id === 'oncall' ? `<div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('levels'))}</button>${S.over && g.stars >= 1 ? `<button class="btn primary" type="button" data-act="ocNext">${esc(t('nextShift'))}</button>` : `<button class="btn primary" type="button" data-act="newRun">${esc(t('newRun'))}</button>`}</div>`
-    : `<div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('levels'))}</button><button class="btn" type="button" data-act="fresh">${esc(t('freshStart'))}</button><button class="btn${showNext ? '' : ' primary'}" type="button" data-act="retry">${esc(t('retrySame'))}</button>${showNext ? `<button class="btn primary" type="button" data-act="next">${esc(t('next'))}</button>` : ''}</div>`}`, 'pm');
+    : `<div class="m-actions"><button class="btn" type="button" data-act="levels">${esc(t('levels'))}</button><button class="btn" type="button" data-act="fresh">${esc(t('freshStart'))}</button><button class="btn${showNext ? '' : ' primary'}" type="button" data-act="retry">${esc(t('retrySame'))}</button>${S.rec && !isSb() ? `<button class="btn" type="button" data-act="replay">${esc(t('rpWatch'))}</button>` : ''}${showNext ? `<button class="btn primary" type="button" data-act="next">${esc(t('next'))}</button>` : ''}</div>`}`, 'pm');
 }
 const SITE = 'https://kraewon7422.github.io/backend-tycoon/';
 function shareText(lines){ return lines.concat([SITE]).join('\n'); }
 function shareHTML(txt){ return `<label class="cap" for="shareBox">${esc(t('shareLabel'))}</label><textarea class="share" id="shareBox" readonly rows="4">${esc(txt)}</textarea><div class="m-actions"><button class="btn" type="button" data-act="share">${esc(t('share'))}</button></div>`; }
 // saves what a finished daily / on-call / challenge game means, and returns the extra lines for its report
+// Online daily leaderboard. Switched off until LB.url and LB.key are filled in (see README: a Supabase table with row-level security).
+// Scores are self-reported by the browser, so the table's own checks (ranges, one row per name per day, rate limits) are what keep it honest.
+const LB = { url:'', key:'' };
+const lbOn = () => !!(LB.url && LB.key);
+const lbHeaders = () => ({ apikey:LB.key, Authorization:'Bearer ' + LB.key, 'Content-Type':'application/json' });
+const lbName = v => String(v || '').replace(/[^\p{L}\p{N} _.-]/gu, '').trim().slice(0, 16);
+async function lbSubmit(day, name, g){
+  const n = lbName(name); if (!lbOn() || !n) return false;
+  const r = await fetch(LB.url + '/rest/v1/daily_scores', { method:'POST', headers:{ ...lbHeaders(), Prefer:'return=minimal' }, body:JSON.stringify({ day, name:n, stars:g.stars, served:Math.round(g.served * 10000) / 10000, money:Math.round(g.money) }) });
+  return r.ok;
+}
+async function lbTop(day){
+  if (!lbOn()) return [];
+  const r = await fetch(LB.url + '/rest/v1/daily_scores?select=name,stars,served,money&day=eq.' + (day | 0) + '&order=stars.desc,served.desc,money.desc&limit=10', { headers:lbHeaders() });
+  return r.ok ? r.json() : [];
+}
+function lbHTML(){ return lbOn() ? `<div class="lb" id="lbBox"><h3>${esc(t('lbTitle'))}</h3><ol id="lbList"><li>${esc(t('lbLoading'))}</li></ol><label class="cap" for="lbName">${esc(t('lbName'))}</label><input id="lbName" maxlength="16" autocomplete="nickname" value="${esc(store.get('bt.lbName') || '')}"><div class="m-actions"><button class="btn" type="button" data-act="lbSend">${esc(t('lbSend'))}</button></div></div>` : ''; }
+function lbFill(day){
+  lbTop(day).then(rows => { const ol = $('#lbList'); if (!ol) return; ol.innerHTML = rows.length ? rows.map(r => `<li><span>${esc(lbName(r.name))}</span><span>${'★'.repeat(Math.max(0, Math.min(3, r.stars | 0)))} ${esc(fmtPct(+r.served || 0))} · ${esc(fmt$(+r.money || 0))}</span></li>`).join('') : `<li>${esc(t('lbEmpty'))}</li>`; })
+    .catch(() => { const ol = $('#lbList'); if (ol) ol.innerHTML = `<li>${esc(t('lbOff'))}</li>`; });
+}
 function recordMode(g){
   const L = S.level, st = '★'.repeat(g.stars) + '☆'.repeat(3 - g.stars);
   if (L.id === 'daily') {
@@ -2887,7 +3541,8 @@ function recordMode(g){
     const best = d[n]; if (!best || g.stars > best.stars || (g.stars === best.stars && g.served > best.served)) d[n] = { stars:g.stars, served:g.served, money:Math.round(g.money) };
     saveProg(); if ((d.streak || 0) >= 3) award('streak');
     const b = d[n], txt = shareText([`Backend Tycoon · ${t('L_daily_t')} #${n} (${dayDate(n)})`, `${'★'.repeat(b.stars) + '☆'.repeat(3 - b.stars)} ${fmtPct(b.served)} · ${fmt$(b.money)}`, L.threats.map(k => t('th_' + k)).join(' · ')]);
-    return { html: `<p class="pm-mode">${esc(t('dailyBest', { s: '★'.repeat(b.stars) + '☆'.repeat(3 - b.stars), k: d.streak || 1 }))}</p>` + shareHTML(txt) };
+    if (lbOn()) setTimeout(() => lbFill(n), 0);
+    return { html: `<p class="pm-mode">${esc(t('dailyBest', { s: '★'.repeat(b.stars) + '☆'.repeat(3 - b.stars), k: d.streak || 1 }))}</p>` + shareHTML(txt) + lbHTML() };
   }
   if (L.id === 'oncall') {
     const n = S.shift, ok = !!S.over && g.stars >= 1, reached = ok ? n : n - 1;
@@ -2930,19 +3585,37 @@ function announceSel(){
 }
 
 // ---------------- actions ----------------
+// a recorded move is [t, kind, arg]; t = -1 means 'before Start'. Moves made after Start only replay once the run has started
+function rpDue(){ if (!rp) return; for (const x of rp.list) if (!x.d && (x[0] < 0 || (S.started && x[0] <= S.t + 1e-9))) { x.d = 1; BT.act(S, x[1], x[2]); } }
+function startReplay(){
+  const L = S.level, rec = S.rec.map(x => x.slice()), keep = S.prep.map(x => x.slice()), d = S.day;
+  startLevel(L.id, false, make ? make() : null); S.day = d; tutEnd();
+  S.rec = rec.map(x => x.slice()); S.prep = keep; // the replay keeps the run's history, so it can be replayed or retried again
+  rp = { list: rec }; rpDue(); renderClient(true); renderInsp(true);
+  onPlay(); setSpeed(4); pushToast(t('rpOn'), 'ok');
+}
 function act(a){
-  const prep = (x, k) => { if (!S.started) S.prep.push([x, k]); };
+  if (rp && S && !S.over && (/^(build|upgrade|remove|backoff|rollback)$/.test(a) || a.startsWith('pol:'))) { pushToast(t('rpLocked')); return; }
+  const rec0 = (x, k) => { if (!rp) S.rec.push([S.started ? S.t : -1, x, k]); };
+  const prep = (x, k) => { rec0(x, k); if (!S.started) S.prep.push([x, k]); };
   const jit = () => { const sp = S.level.spike; if (S.started && sp && sp.t - S.t > 0 && sp.t - S.t <= 5) S.jit = true; };
   if (a === 'build' && sel) { if (BT.build(S, sel)) { prep('build', sel); jit(); bump(sel, 'build'); sfx('build'); renderInsp(true); } }
   else if (a === 'upgrade' && sel) { if (BT.upgrade(S, sel)) { prep('upgrade', sel); jit(); bump(sel, 'build'); sfx('upgrade'); wantTerm('scale'); renderInsp(true); } }
   else if (a === 'remove' && sel) { if (BT.remove(S, sel)) { prep('remove', sel); sfx('remove'); renderInsp(true); } }
   else if (a === 'backoff' || a === 'pol:backoff') { if (BT.buyBackoff(S)) { prep('backoff'); sfx('upgrade'); renderClient(true); } }
   else if (a.startsWith('pol:')) { const k = a.slice(4); if (BT.buyPolicy(S, k)) { prep('policy', k); jit(); sfx(k === 'degrade' && !S.degrade ? 'remove' : 'upgrade'); renderClient(true); } }
-  else if (a === 'rollback') { if (BT.rollback(S)) { sfx('upgrade'); renderClient(true); } }
+  else if (a === 'rollback') { if (BT.rollback(S)) { rec0('rollback'); sfx('upgrade'); renderClient(true); } }
+  else if (a === 'replay' && S && S.over) startReplay();
+  else if (a === 'lbSend' && S && S.over && S.level.id === 'daily') { const inp = $('#lbName'), n = S.day || dayNum(), g = BT.grade(S); if (inp) store.set('bt.lbName', lbName(inp.value));
+    if (!lbName(inp && inp.value)) { pushToast(t('lbNeedName')); return; }
+    lbSubmit(n, inp && inp.value, g).then(ok => { pushToast(t(ok ? 'lbSent' : 'lbFail'), ok ? 'ok' : undefined); if (ok) lbFill(n); }).catch(() => pushToast(t('lbOff'))); }
   else if (a === 'desel') { sel = null; renderInsp(true); }
   else if (a === 'sbSpike') BT.sbSpike(S);
   else if (a === 'sbChaos') BT.sbChaos(S);
   else if (a === 'sbFlush') BT.sbFlush(S);
+  else if (a === 'sbShare') { const url = location.origin + location.pathname + '?sb=' + BT.sbEncode(S), out = $('#sbShareOut');
+    const done = ok => { out.hidden = false; out.textContent = (ok ? t('sbCopied') + ' ' : t('sbCopyHint') + ' ') + url; };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(() => done(true), () => done(false)); else done(false); }
   else if (a === 'close' && modalKind === 'term' && termBack && S && !S.started) { termBack = false; showBriefing(); }
   else if (a === 'close') { const was = modalKind; closeModal(); if (was === 'menu' && menuResume && S && S.started && !S.over && !tut.hold) { running = true; syncToolbar(); } if (was === 'term' || was === 'book') afterTerm(); if (!S) renderTitle(); }
   else if (a === 'book') showBook();
@@ -2951,7 +3624,7 @@ function act(a){
   else if (a === 'tutSkip') { const held = tut.hold; tutEnd(); if (held && S && S.started && !S.over) { running = true; syncToolbar(); } }
   else if (a === 'levels') showTitle();
   else if ((a === 'restart' || a === 'retry' || a === 'fresh') && S && S.level.id === 'oncall' && S.over) showPostmortem(); // a finished shift cannot be replayed
-  else if (a === 'restart' || a === 'retry') { if (S) { const keep = S.prep.slice(), d = S.day; startLevel(S.level.id, false, make ? make() : null); S.day = d; for (const [x, k] of keep) { if (x === 'build') BT.build(S, k); else if (x === 'upgrade') BT.upgrade(S, k); else if (x === 'remove') BT.remove(S, k); else if (x === 'backoff') BT.buyBackoff(S); else if (x === 'policy') BT.buyPolicy(S, k); S.prep.push([x, k]); } renderInsp(true); renderClient(true); edgeSig = ''; } }
+  else if (a === 'restart' || a === 'retry') { if (S) { const keep = S.prep.slice(), d = S.day; startLevel(S.level.id, false, make ? make() : null); S.day = d; for (const [x, k] of keep) { if (x === 'build') BT.build(S, k); else if (x === 'upgrade') BT.upgrade(S, k); else if (x === 'remove') BT.remove(S, k); else if (x === 'backoff') BT.buyBackoff(S); else if (x === 'policy') BT.buyPolicy(S, k); S.prep.push([x, k]); S.rec.push([-1, x, k]); } renderInsp(true); renderClient(true); edgeSig = ''; } }
   else if (a === 'fresh') { if (S) { const d = S.day; startLevel(S.level.id, false, make ? make() : null); S.day = d; } }
   else if (a.startsWith('ch:') && S) startChallenge(S.level.id, a.slice(3));
   else if (a === 'ocNext' && S && S.over) showPerks();
@@ -3137,11 +3810,13 @@ function drawSlot(k){
     return;
   }
   cx.fillStyle = PAL.paper; cx.fillRect(l, tp, w, h);
+  const blindM = S.level.blind && !S.metrics; // flying blind: no load numbers until metrics exist
   if (c.state === 'down') hatch(l, tp, w, h, A(PAL.bad, 0.28));
-  else if (c.over) hatch(l, tp, w, h, A(PAL.bad, 0.16));
+  else if (c.over && !blindM) hatch(l, tp, w, h, A(PAL.bad, 0.16));
   // heat bar along the top: how close an overloaded box is to crashing
-  if (c.state === 'up' && c.heat > 0.05) { cx.fillStyle = PAL.bad; cx.fillRect(l, tp, w * Math.min(1, c.heat / T.crashAfter), 3); }
-  cx.save(); cx.lineWidth = c.over || c.state === 'down' ? 2.2 : 1.6; cx.strokeStyle = c.over || c.state === 'down' ? PAL.bad : PAL.ink;
+  if (c.state === 'up' && c.heat > 0.05 && !blindM) { cx.fillStyle = PAL.bad; cx.fillRect(l, tp, w * Math.min(1, c.heat / T.crashAfter), 3); }
+  const hot = (c.over && !blindM) || c.state === 'down';
+  cx.save(); cx.lineWidth = hot ? 2.2 : 1.6; cx.strokeStyle = hot ? PAL.bad : PAL.ink;
   if (c.state === 'boot') cx.setLineDash([6, 4]);
   cx.strokeRect(l, tp, w, h); cx.restore();
   // name + size
@@ -3160,9 +3835,10 @@ function drawSlot(k){
   if (c.state === 'boot') { v = compact ? c.timer.toFixed(1) + 's' : t('w_boot') + ' ' + c.timer.toFixed(1) + 's'; col = PAL.warnInk; }
   else if (c.state === 'down') { v = compact ? c.timer.toFixed(1) + 's' : t('w_down') + ' ' + c.timer.toFixed(1) + 's'; col = PAL.badInk; }
   else if (c.type === 'standby') { v = t('w_ready'); col = PAL.ok; }
+  else if (blindM && S.started) { v = '?'; col = PAL.ink2; }
   else { v = S.started ? (c.util > 9.99 ? '999%+' : Math.round(c.util * 100) + '%') : '—'; col = S.started ? (k === 'wk' ? PAL.ink : utilColor(c.util)) : PAL.ink2; } // workers are meant to run flat out
   text(v, compact ? x : l + 8, compact ? y + 6 : tp + 37, F(700, compact ? 15 : 17), col, compact ? 'center' : 'left');
-  if (!compact && c.state === 'up' && S.started) {
+  if (!compact && c.state === 'up' && S.started && !blindM) {
     let sub = '';
     if (ty === 'cache') sub = t('w_hit') + ' ' + Math.round(c.h * 100) + '%';
     else if (ty === 'cdn') sub = fmtK(c.hits || 0) + ' ' + t('u_req');
@@ -3173,7 +3849,7 @@ function drawSlot(k){
     if (sub) text(sub, l + w - 8, tp + 37, F(600, 11), ty === 'queue' && c.buf > 1 ? PAL.ok : PAL.ink2, 'right');
   }
   // load bar
-  if (S.started && c.state === 'up') { cx.fillStyle = A(PAL.ink, 0.1); cx.fillRect(l + 1, tp + h - 6, w - 2, 5); cx.fillStyle = k === 'wk' ? PAL.ok : c.util >= 1 ? PAL.bad : c.util >= 0.7 ? PAL.warn : PAL.ok; cx.fillRect(l + 1, tp + h - 6, (w - 2) * Math.min(1, c.util), 5); }
+  if (S.started && c.state === 'up' && !blindM) { cx.fillStyle = A(PAL.ink, 0.1); cx.fillRect(l + 1, tp + h - 6, w - 2, 5); cx.fillStyle = k === 'wk' ? PAL.ok : c.util >= 1 ? PAL.bad : c.util >= 0.7 ? PAL.warn : PAL.ok; cx.fillRect(l + 1, tp + h - 6, (w - 2) * Math.min(1, c.util), 5); }
 }
 function drawInet(){
   const [x, y] = lay.pos.inet, [w, h] = boxSize('inet'), l = x - w / 2, tp = y - h / 2, mono = MONO;
@@ -3220,13 +3896,31 @@ function drawStatusTags(){
   }
   if (L.job && S.started) { const k = C.wk ? 'wk' : 'mq', [x, y] = lay.pos[k], [, h] = boxSize(k), late = S.t >= L.job.due && S.jobDoneT == null; pill(x, y + h / 2 + 13, late ? t('w_late') : t('w_job', { p: Math.floor(Math.min(1, S.jobDone / L.job.units) * 100) + '%' }), late ? PAL.bad : S.jobDoneT != null ? PAL.good : PAL.ink, PAL.paper); }
   if (C.rg && !S.geodns) { const [x, y] = lay.pos.rg, [, h] = boxSize('rg'); pill(x, y + h / 2 + 13, t('w_geo'), PAL.warn, PAL.ink); }
+  // v10: what the slow query log reveals, index progress, queue lag and dead letters, the slow payment call
+  if (L.scan && C.db) { const [x, y] = lay.pos.db, [, h] = boxSize('db'), tags = [];
+    const idxP = S.index ? Math.min(1, (S.t - S.idxT) / BT.IDX_BUILD) : 0;
+    if (S.index && idxP < 1) tags.push([t('w_idx', { p: Math.floor(idxP * 100) + '%' }), PAL.warn, PAL.ink]);
+    else if (S.slowlog && !S.index) tags.push([t('w_scan'), PAL.bad, PAL.paper]);
+    if (S.slowlog && L.nplus && !(S.nfix && S.t - S.nfixT >= BT.NFIX_T)) tags.push([t('w_nplus'), PAL.bad, PAL.paper]);
+    tags.forEach((g, i) => pill(x, y + h / 2 + 13 + i * 18, g[0], g[1], g[2])); }
+  if (L.sla && C.mq && S.started) { const [x, y] = lay.pos.mq, [, h] = boxSize('mq'), bad = S.lag > L.sla;
+    pill(x, y + h / 2 + 13, t('w_lag', { s: Math.round(S.lag || 0) }), bad ? PAL.bad : PAL.warn, bad ? PAL.paper : PAL.ink);
+    if (S.dlq && S.dlqN >= 1) pill(x, y + h / 2 + 31, t('w_dlq', { n: Math.floor(S.dlqN) }), PAL.warn, PAL.ink); }
+  if (L.chain && S.tracing && S.started) { const [x, y] = lay.pos.lb, [, h] = boxSize('lb'); let i = 0;
+    for (const id of BT.CHAIN) { const w = S.svcW[id] || 0, slow = w > 0.08; if (!slow && !S['fb_' + id]) continue; // show a call as soon as it starts climbing
+      pill(x, y + h / 2 + 13 + i * 18, t('w_svc', { n: t('svc_' + id), s: (S['fb_' + id] ? Math.min(w, BT.FB_T) : w).toFixed(2) }), w > 0.3 && !S['fb_' + id] ? PAL.bad : PAL.warn, w > 0.3 && !S['fb_' + id] ? PAL.paper : PAL.ink); i++; } }
+  if (L.mig && C.db && C.db.migLock) { const [x, y] = lay.pos.db, [, h] = boxSize('db'); pill(x, y + h / 2 + 13, t('w_lock'), PAL.bad, PAL.paper); }
+  if (L.leak && S.logs) for (const s of BT.SERVERS) { const c = C[s]; if (c && c.state === 'down' && c.oom) { const [x, y] = lay.pos[s], [, h] = boxSize(s); pill(x, y - h / 2 - 11, t('w_oom'), PAL.bad, PAL.paper); } }
+  if (L.tokLeak && S.leakT != null && !S.revoke) { const [x, y] = lay.pos.db, [, h] = boxSize('db'); pill(x, y + h / 2 + 13, t('w_leak'), PAL.bad, PAL.paper); }
+  if (L.pay && S.started && (S.payW > 0.5 || S.pbrk === 'open')) { const [x, y] = lay.pos.lb, [, h] = boxSize('lb'), open = S.breaker && S.pbrk === 'open';
+    pill(x, y + h / 2 + 13, open ? t('w_pbrk') : t('w_pay', { s: S.payW.toFixed(1) }), open ? PAL.warn : PAL.bad, open ? PAL.ink : PAL.paper); }
   if (C.stby && S.foT > 0) { const [x, y] = lay.pos.stby, [, h] = boxSize('stby'); pill(x, y - h / 2 - 11, t('w_fo', { s: Math.max(0, BT.FAILOVER - S.foT).toFixed(1) }), PAL.warn, PAL.ink); }
   for (const s of BT.SERVERS) {
     const c = C[s]; if (!c) continue;
     const [x, y] = lay.pos[s], [w, h] = boxSize(s), r = x + w / 2, tp = y - h / 2;
     if (c.bug) pill(r, tp - 10, t('w_bug'), PAL.bad, PAL.paper, 'right');
     else if (c.auto) pill(r, tp - 10, t('w_auto'), PAL.ok, PAL.paper, 'right');
-    if (c.poolLim && c.state === 'up' && S.started && !lay.port) pill(x - w / 2, tp - 10, t('w_pool'), PAL.warn, PAL.ink, 'left');
+    if (c.poolLim && c.state === 'up' && S.started && !lay.port && !(S.level.blind && !S.metrics)) pill(x - w / 2, tp - 10, t('w_pool'), PAL.warn, PAL.ink, 'left');
   }
   const db = C.db;
   if (db) {
@@ -3370,16 +4064,19 @@ cv.addEventListener('keydown', e => {
 
 // ================= term cards, guide box, tutorial, badges =================
 // ---- term cards ----
-const TERM_IDS = ['request', 'rps', 'server', 'capacity', 'latency', 'p99', 'timeout', 'retry', 'backoff', 'lb', 'health', 'scale', 'cache', 'coldcache', 'readwrite', 'db', 'mq', 'lock', 'limiter', 'ddos', 'replica', 'cdn', 'pool', 'breaker', 'degrade', 'autoscale', 'canary', 'idem', 'shard', 'hotkey', 'replag', 'ttl', 'stampede', 'coalesce', 'ryw', 'zone', 'spof', 'failover', 'slo', 'websocket', 'pubsub', 'bgjob', 'priority', 'region', 'geodns'];
+const TERM_IDS = ['request', 'rps', 'server', 'capacity', 'latency', 'p99', 'timeout', 'retry', 'backoff', 'lb', 'health', 'scale', 'cache', 'coldcache', 'readwrite', 'db', 'mq', 'lock', 'limiter', 'ddos', 'replica', 'cdn', 'pool', 'breaker', 'degrade', 'autoscale', 'canary', 'idem', 'shard', 'hotkey', 'replag', 'ttl', 'stampede', 'coalesce', 'ryw', 'zone', 'spof', 'failover', 'slo', 'websocket', 'pubsub', 'bgjob', 'priority', 'region', 'geodns', 'index', 'nplus1', 'slowlog', 'conlag', 'dlq', 'backpressure', 'extdep', 'timeoutbud', 'bulkhead', 'microsvc', 'apigw', 'tracing', 'fallback', 'zdmig', 'bluegreen', 'featflag', 'reserved', 'spot', 'costcap', 'observ', 'alerting', 'memleak', 'credstuff', 'pwhash', 'sessjwt', 'revoke'];
 const TERM_REL = { request:['rps'], rps:['capacity'], server:['capacity', 'scale'], capacity:['latency'], latency:['p99', 'timeout'], p99:['latency'], timeout:['retry'], retry:['backoff'], backoff:['retry'],
   lb:['health', 'scale'], health:['lb'], scale:['lb'], cache:['coldcache', 'readwrite'], coldcache:['cache'], readwrite:['cache', 'mq', 'replica'], db:['readwrite', 'replica'], mq:['readwrite', 'lock'], lock:['mq'],
   limiter:['ddos'], ddos:['limiter', 'cache'], replica:['readwrite', 'db'],
   cdn:['cache', 'scale'], pool:['db', 'breaker'], breaker:['pool', 'timeout'], degrade:['breaker', 'capacity'], autoscale:['scale', 'capacity'], canary:['health', 'p99'], idem:['retry', 'readwrite'],
   shard:['hotkey', 'db'], hotkey:['shard'], replag:['replica', 'ryw'], ttl:['cache', 'stampede'], stampede:['coalesce', 'ttl'], coalesce:['stampede'], ryw:['replag'],
-  zone:['spof', 'failover'], spof:['zone', 'failover'], failover:['spof', 'health'], slo:['p99'], websocket:['pubsub', 'capacity'], pubsub:['websocket'], bgjob:['mq', 'priority', 'idem'], priority:['bgjob'], region:['geodns', 'latency', 'replag'], geodns:['region', 'ttl'] };
+  zone:['spof', 'failover'], spof:['zone', 'failover'], failover:['spof', 'health'], slo:['p99'], websocket:['pubsub', 'capacity'], pubsub:['websocket'], bgjob:['mq', 'priority', 'idem'], priority:['bgjob'], region:['geodns', 'latency', 'replag'], geodns:['region', 'ttl'],
+  index:['slowlog', 'nplus1', 'db'], nplus1:['index', 'slowlog'], slowlog:['index', 'nplus1'], conlag:['mq', 'dlq', 'backpressure'], dlq:['conlag', 'idem'], backpressure:['conlag', 'limiter'], extdep:['timeoutbud', 'bulkhead', 'breaker'], timeoutbud:['timeout', 'extdep'], bulkhead:['extdep', 'breaker', 'pool'],
+  microsvc:['tracing', 'fallback', 'apigw'], apigw:['microsvc', 'limiter'], tracing:['microsvc', 'observ'], fallback:['timeout', 'breaker', 'degrade'], zdmig:['bluegreen', 'featflag'], bluegreen:['zdmig', 'canary', 'featflag'], featflag:['canary', 'bluegreen'],
+  reserved:['spot', 'autoscale'], spot:['reserved', 'autoscale'], costcap:['autoscale', 'ddos'], observ:['alerting', 'tracing', 'memleak'], alerting:['observ'], memleak:['observ'], credstuff:['pwhash', 'limiter'], pwhash:['credstuff'], sessjwt:['revoke'], revoke:['sessjwt', 'pwhash'] };
 const TYPE_TERM = { server:'server', lb:'lb', cache:'cache', queue:'mq', db:'db', replica:'replica', limiter:'limiter', cdn:'cdn', shard:'shard', standby:'failover', broker:'pubsub', worker:'bgjob', region:'region' };
-const LEVEL_TERMS = { lunch:['request', 'rps'], reg:['readwrite', 'backoff'], ticket:['lock'], ddos:['ddos'], exam:['cdn'], slowdb:['pool'], deploy:['canary'], merch:['autoscale'], shard:['shard'], stale:['replag'], zone:['zone', 'spof'], chat:['websocket'], batch:['bgjob'], global:['region'] };
-const POL_TERM = { backoff:'backoff', breaker:'breaker', idem:'idem', autoscale:'autoscale', canary:'canary', degrade:'degrade', shardkey:'hotkey', ttl:'ttl', ryw:'ryw', coalesce:'coalesce', jobprio:'priority', geodns:'geodns' };
+const LEVEL_TERMS = { lunch:['request', 'rps'], reg:['readwrite', 'backoff'], ticket:['lock'], ddos:['ddos'], exam:['cdn'], slowdb:['pool'], deploy:['canary'], merch:['autoscale'], shard:['shard'], stale:['replag'], zone:['zone', 'spof'], chat:['websocket'], batch:['bgjob'], global:['region'], search:['index', 'nplus1'], orders:['conlag'], payment:['extdep'], micro:['microsvc'], migrate:['zdmig'], bill:['reserved', 'spot'], observe:['observ'], security:['credstuff', 'pwhash'] };
+const POL_TERM = { backoff:'backoff', breaker:'breaker', idem:'idem', autoscale:'autoscale', canary:'canary', degrade:'degrade', shardkey:'hotkey', ttl:'ttl', ryw:'ryw', coalesce:'coalesce', jobprio:'priority', geodns:'geodns', index:'index', nfix:'nplus1', slowlog:'slowlog', dlq:'dlq', bp:'backpressure', paytmo:'timeoutbud', bulkhead:'bulkhead', gateway:'apigw', tracing:'tracing', fb_inv:'fallback', fb_rev:'fallback', fb_rec:'fallback', expand:'zdmig', bluegreen:'bluegreen', flag:'featflag', reserved:'reserved', spot:'spot', asmax:'costcap', metrics:'observ', alerts:'alerting', logs:'observ', leakfix:'memleak', loginrl:'credstuff', jwt:'sessjwt', revoke:'revoke' };
 let seenTerms; try { const v = JSON.parse(store.get('bt.terms') || '[]'); seenTerms = new Set(Array.isArray(v) ? v : []); } catch (e) { seenTerms = new Set(); }
 let termAuto = store.get('bt.termAuto') !== '0' && !Q.has('noterms'), termPaused = false, termFromBook = false;
 const announced = new Set(); // words the guide box already pointed at this session
@@ -3456,7 +4153,7 @@ function say(msg, o = {}){
 function hideByte(){ $('#byteBubble').hidden = true; byteHide = Infinity; }
 function byteTick(now){
   if (now > byteHide) hideByte();
-  if (S && lay) { const tl = !lay.port && ['r1', 'db2', 'stby', 'wk', 'ps'].some(k => visibleSlot(k)); const b = $('#byte'); if (b.classList.contains('tl') !== tl) b.classList.toggle('tl', tl); }
+  if (S && lay) { const tl = !lay.port && ['r1', 'db2', 'stby', 'wk', 'ps', 'mq'].some(k => visibleSlot(k)); const b = $('#byte'); if (b.classList.contains('tl') !== tl) b.classList.toggle('tl', tl); }
   // a folded tutorial step can be opened again with the small "Show guide" button
   const showBtn = $('#byteBubble').hidden && tutActive();
   if ($('#byteAv').hidden === showBtn) $('#byteAv').hidden = !showBtn;
@@ -3523,6 +4220,14 @@ const LEVEL_TUT = {
   chat:[{ k:'mt_chat1', next:true, chips:['websocket'] }, { k:'mt_chat2', target:'ps', wait:() => !!S.comps.ps || S.started, chips:['pubsub'] }],
   batch:[{ k:'mt_batch1', next:true, chips:['bgjob'] }, { k:'mt_batch2', dom:'#clientCard', next:true, chips:['priority', 'mq'] }],
   global:[{ k:'mt_global1', next:true, chips:['region', 'latency'] }, { k:'mt_global2', target:'rg', wait:() => !!S.comps.rg || S.started, chips:['geodns', 'cdn'] }],
+  search:[{ k:'mt_search1', dom:'#clientCard', wait:() => S.slowlog || S.started, chips:['slowlog'] }, { k:'mt_search2', dom:'#clientCard', wait:() => (S.index && S.nfix) || S.started, chips:['index', 'nplus1'] }],
+  orders:[{ k:'mt_orders1', next:true, chips:['conlag', 'mq'] }, { k:'mt_orders2', dom:'#clientCard', wait:() => S.dlq || S.started, chips:['dlq', 'backpressure'] }],
+  micro:[{ k:'mt_micro1', dom:'#clientCard', wait:() => S.tracing || S.started, chips:['microsvc', 'tracing'] }, { k:'mt_micro2', dom:'#clientCard', next:true, chips:['fallback', 'apigw'] }],
+  migrate:[{ k:'mt_migrate1', dom:'#clientCard', wait:() => S.expand || S.started, chips:['zdmig'] }, { k:'mt_migrate2', dom:'#clientCard', next:true, chips:['featflag', 'bluegreen'] }],
+  bill:[{ k:'mt_bill1', next:true, chips:['autoscale', 'costcap'] }, { k:'mt_bill2', dom:'#clientCard', wait:() => S.reserved || S.spot || S.started, chips:['reserved', 'spot'] }, { k:'mt_bill3', next:true, chips:['limiter', 'costcap'] }],
+  observe:[{ k:'mt_observe1', dom:'#clientCard', wait:() => S.metrics || S.started, chips:['observ', 'alerting'] }, { k:'mt_observe2', next:true, chips:['memleak'] }],
+  security:[{ k:'mt_security1', dom:'#clientCard', wait:() => S.loginrl || S.started, chips:['credstuff', 'pwhash'] }, { k:'mt_security2', dom:'#clientCard', next:true, chips:['sessjwt', 'revoke'] }],
+  payment:[{ k:'mt_payment1', next:true, chips:['extdep', 'timeout'] }, { k:'mt_payment2', dom:'#clientCard', wait:() => S.bulkhead || S.paytmo || S.breaker || S.started, chips:['bulkhead', 'timeoutbud', 'breaker'] }],
 };
 prog.tut = prog.tut && typeof prog.tut === 'object' ? prog.tut : {};
 function tutStart(list, lv){ tut.on = true; tut.list = list; tut.lv = lv; tut.i = 0; tut.shownAt = -1; tut.hold = false; }
@@ -3554,7 +4259,7 @@ function tutAdvance(){
 function tutEnd(){ if (tut.on && tut.lv && tut.lv !== 'intro') { prog.tut[tut.lv] = 1; saveProg(); } tut.on = false; tut.hold = false; spot(null); hideByte(); }
 
 // ---- badges ----
-const ACH = ['first', 'nocrash', 'jit', 'frugal', 'wall', 'clean', 'scaler', 'sharded', 'fresh', 'zones', 'chatty', 'night', 'global', 'all', 'perfect', 'scholar', 'hardy', 'streak', 'veteran'];
+const ACH = ['first', 'nocrash', 'jit', 'frugal', 'wall', 'clean', 'scaler', 'sharded', 'fresh', 'zones', 'chatty', 'night', 'global', 'indexed', 'unjammed', 'bulkhead', 'tracer', 'nolock', 'cfo', 'eyes', 'guard', 'all', 'perfect', 'scholar', 'hardy', 'streak', 'veteran'];
 prog.ach = prog.ach && typeof prog.ach === 'object' ? prog.ach : {};
 let newAch = [];
 function award(id){
@@ -3579,6 +4284,10 @@ function checkAch(g){
   if (L.id === 'chat' && g.stars === 3) award('chatty');
   if (L.id === 'batch' && g.stars === 3) award('night');
   if (L.id === 'global' && g.stars === 3) award('global');
+  if (L.id === 'search' && g.stars === 3) award('indexed');
+  if (L.id === 'orders' && g.stars === 3) award('unjammed');
+  if (L.id === 'payment' && g.stars === 3) award('bulkhead');
+  for (const [lv, a] of [['micro', 'tracer'], ['migrate', 'nolock'], ['bill', 'cfo'], ['observe', 'eyes'], ['security', 'guard']]) if (L.id === lv && g.stars === 3) award(a);
   const INC = BT.LEVELS.filter(l => !l.tutorial && l.id !== 'sandbox').map(l => l.id);
   if (INC.every(id => (prog.stars[id] || 0) >= 1)) award('all');
   if (INC.every(id => (prog.stars[id] || 0) >= 3)) award('perfect');
@@ -3638,6 +4347,7 @@ function drainPager(){
   const box = $('#pager');
   while (S.pager.length) {
     const p = S.pager.shift(), msg = t('ev_' + p.k, { c: p.slot ? compName(p.slot) : '' });
+    if (S.level.blind && !S.alerts && !/^(n_|leakfix)/.test(p.k)) continue; // no alerting yet: nobody is told
     if (SND[p.k]) sfx(SND[p.k]);
     byteOnEvent(p);
     if (p.k === 'crash') bump(p.slot, 'crash');
@@ -3661,6 +4371,7 @@ function drawChart(c, o){
   if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
   const g = c.getContext('2d'), mono = MONO, P = CHART_PAD;
   g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+  if (o.blind) { g.fillStyle = PAL.ink2; g.font = `600 12px ${mono}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(t('blindChart'), W / 2, H / 2); return; }
   const iw = W - P.l - P.r, ih = H - P.t - P.b, map = o.map || (v => v);
   let ymax = o.yMax; if (ymax == null) { ymax = 0; for (const s of o.series) for (const v of s.v) ymax = Math.max(ymax, v); if (o.minMax) ymax = Math.max(ymax, o.minMax); ymax = niceMax(ymax * 1.05); }
   const ymin = o.yMin || 0, mlo = map(ymin), mhi = map(ymax);
@@ -3715,14 +4426,14 @@ function drawCharts(force){
   if (!force && lastT === chartLen) return; chartLen = lastT;
   const H = S.hist, L = S.level, tt = H.map(h => h.t);
   const x0 = isSb() ? (H.length ? H[0].t - 1 : 0) : 0, x1 = isSb() ? Math.max(x0 + 180, H.length ? H[H.length - 1].t : 0) : L.dur;
-  const base = { t:tt, x0, x1, events:chartEvents(), now: H.length && !S.over ? H[H.length - 1].t : null };
+  const base = { t:tt, x0, x1, events:chartEvents(), now: H.length && !S.over ? H[H.length - 1].t : null }, bl = !!(L.blind && !S.metrics);
   const ms = v => v >= 1 ? v.toFixed(v >= 2.95 ? 0 : 1) + 's' : Math.round(v * 1000) + 'ms';
-  drawChart(CH.traffic, { ...base, fmt:fmtK, minMax:100, tip:i => [`${t('lg_in')} ${fmtK(H[i].inL)}`, `${t('lg_ok')} ${fmtK(H[i].ok)}`, `${t('lg_fail')} ${fmtK(H[i].fail)}`].concat(H[i].inB > 1 ? [`${t('lg_bot')} ${fmtK(H[i].inB)}`] : []), series:[
+  drawChart(CH.traffic, { ...base, blind:bl, fmt:fmtK, minMax:100, tip:i => [`${t('lg_in')} ${fmtK(H[i].inL)}`, `${t('lg_ok')} ${fmtK(H[i].ok)}`, `${t('lg_fail')} ${fmtK(H[i].fail)}`].concat(H[i].inB > 1 ? [`${t('lg_bot')} ${fmtK(H[i].inB)}`] : []), series:[
     { v:H.map(h => h.inB), c:PAL.bot, dash:true, w:1.4 }, { v:H.map(h => h.ok), c:PAL.ok, fill:A(PAL.ok, 0.12), w:1.4 }, { v:H.map(h => h.inL), c:PAL.ink, w:1.6 }, { v:H.map(h => h.fail), c:PAL.badInk, w:1.6 } ] });
   // latency on a log scale: 10 ms … 3 s, so "fine", "slow" and "timing out" look different
-  drawChart(CH.lat, { ...base, fmt:ms, yMin:0.01, yMax:3, map:v => Math.log10(v), ticks:[0.01, 0.1, 1, 3], refs:[{ v:1, c:PAL.badInk }], tip:i => [`p99 ${fmtMs(H[i].p99)}`, `p50 ${fmtMs(H[i].p50)}`], series:[
+  drawChart(CH.lat, { ...base, blind:bl, fmt:ms, yMin:0.01, yMax:3, map:v => Math.log10(v), ticks:[0.01, 0.1, 1, 3], refs:[{ v:1, c:PAL.badInk }], tip:i => [`p99 ${fmtMs(H[i].p99)}`, `p50 ${fmtMs(H[i].p50)}`], series:[
     { v:H.map(h => Math.max(0.01, h.p50)), c:PAL.ok, w:1.4 }, { v:H.map(h => Math.max(0.01, h.p99)), c:PAL.ink, w:1.6 } ] });
-  drawChart(CH.err, { ...base, fmt:v => Math.round(v * 100) + '%', yMax:1, tip:i => [`${t('lg_err')} ${Math.round(H[i].err * 100)}%`, `${t('lg_retry')} ${Math.round(H[i].rshare * 100)}%`], series:[
+  drawChart(CH.err, { ...base, blind:bl, fmt:v => Math.round(v * 100) + '%', yMax:1, tip:i => [`${t('lg_err')} ${Math.round(H[i].err * 100)}%`, `${t('lg_retry')} ${Math.round(H[i].rshare * 100)}%`], series:[
     { v:H.map(h => h.rshare), c:PAL.warnInk, dash:true, w:1.4 }, { v:H.map(h => h.err), c:PAL.badInk, fill:A(PAL.bad, 0.12), w:1.6 } ] });
   if (isSb()) drawChart(CH.money, { ...base, fmt:() => '∞', yMax:1, tip:() => ['∞'], series:[] });
   else {
@@ -3730,9 +4441,9 @@ function drawCharts(force){
     drawChart(CH.money, { ...base, fmt:v => (v < -0.5 ? '−' : '') + '$' + fmtK(Math.abs(v)), yMin:lo, yMax:niceMax(hi * 1.05), refs:[{ v:L.moneyGoal, c:PAL.ink }], tip:i => [fmt$(H[i].money)], series:[{ v:mv, c:PAL.ok, fill:A(PAL.ok, 0.1), w:1.6 }] });
   }
   const h = H[H.length - 1];
-  $('#nowTraffic').textContent = h ? fmtK(h.inL + h.inB) + ' ' + t('u_req') : '—';
-  $('#nowLat').textContent = h && h.ok > 0 ? 'p99 ' + fmtMs(h.p99) : '—';
-  $('#nowErr').textContent = h ? Math.round(h.err * 100) + '%' : '—';
+  $('#nowTraffic').textContent = h && !bl ? fmtK(h.inL + h.inB) + ' ' + t('u_req') : '—';
+  $('#nowLat').textContent = h && h.ok > 0 && !bl ? 'p99 ' + fmtMs(h.p99) : '—';
+  $('#nowErr').textContent = h && !bl ? Math.round(h.err * 100) + '%' : '—';
   $('#nowMoney').textContent = fmt$(S.money);
 }
 
@@ -3743,7 +4454,7 @@ function frame(ts){
   if (S && !$('#game').hidden) {
     if (running && S.started && !S.over) {
       accum += rdt * speed; let n = 0;
-      while (accum >= BT.DT && n < 60 && !S.over) { BT.step(S); accum -= BT.DT; n++; }
+      while (accum >= BT.DT && n < 60 && !S.over) { rpDue(); BT.step(S); accum -= BT.DT; n++; }
       if (n >= 60) accum = 0;
     }
     updateDots(rdt); drawBoard(); drainPager();
@@ -3768,6 +4479,19 @@ function uiProbe(){
     S.over = 'done'; showPostmortem(); act('lang'); closeModal(); showMenu(); act('close');
   });
   tryStep('restart', () => { startLevel('reg', false); onPlay(); for (let i = 0; i < 50; i++) BT.step(S); updateDots(0.1); act('restart'); if (S.t !== 0 || dots.length || S.started) throw new Error('restart left state behind'); });
+  tryStep('leaderboard', () => { if (lbOn()) throw new Error('leaderboard must ship switched off'); if (lbHTML() !== '') throw new Error('leaderboard box shown while off');
+    if (/[<>"'&=]/.test(lbName('<img src=x onerror="a">Bob&')) || lbName('x'.repeat(40)).length > 16) throw new Error('name not cleaned');
+    const f0 = window.fetch; let sent = null; LB.url = 'https://lb.invalid'; LB.key = 'k';
+    window.fetch = (u, o) => { sent = { u, o }; return Promise.resolve({ ok:true, json:() => Promise.resolve([]) }); };
+    try { lbSubmit(7, 'Ann', { stars:2, served:0.987654, money:1234.6 }); } finally { window.fetch = f0; LB.url = ''; LB.key = ''; }
+    const body = sent && JSON.parse(sent.o.body);
+    if (!body || sent.u !== 'https://lb.invalid/rest/v1/daily_scores' || body.day !== 7 || body.name !== 'Ann' || body.stars !== 2 || body.money !== 1235) throw new Error('bad submit ' + JSON.stringify(body)); });
+  tryStep('replay', () => { startLevel('reg', false); sel = 's2'; act('build'); onPlay(); for (let i = 0; i < 200; i++) BT.step(S); sel = 'cache'; act('upgrade'); while (!S.over) BT.step(S);
+    const want = BT.grade(S); act('replay'); if (!rp || !S.comps.s2) throw new Error('replay did not start with the pre-start build'); while (!S.over) { rpDue(); BT.step(S); }
+    const got = BT.grade(S); if (Math.abs(got.served - want.served) > 1e-9 || Math.abs(got.money - want.money) > 1e-6) throw new Error('replay diverged ' + want.served + ' vs ' + got.served);
+    act('replay'); while (!S.over) { rpDue(); BT.step(S); } const again = BT.grade(S); if (Math.abs(again.money - want.money) > 1e-6) throw new Error('replay of a replay diverged');
+    act('retry'); if (!S.comps.s2) throw new Error('retry after replay lost the setup'); onPlay(); while (!S.over) BT.step(S); const r2 = BT.grade(S); act('replay'); while (!S.over) { rpDue(); BT.step(S); }
+    if (Math.abs(BT.grade(S).money - r2.money) > 1e-6) throw new Error('retry-then-replay diverged'); sel = null; });
   tryStep('sandbox', () => { startLevel('sandbox', false); onPlay(); act('sbSpike'); act('sbChaos'); act('sbFlush'); for (let i = 0; i < 100; i++) BT.step(S); drawCharts(true); });
   tryStep('portrait', () => { lay = LAY.port; edgeSig = ''; drawBoard(); resizeBoard(); });
   R.push({ name:'UI probe: every level builds, runs, reports and switches language', pass:!errs.length, info:errs.join(' | ') });
@@ -3811,6 +4535,7 @@ function runTestsUI(){
 
 // ---------------- boot ----------------
 applyStatic(); renderTitle();
+if (Q.has('sb')) { const cfg = BT.sbDecode(Q.get('sb')); if (cfg) { const mk = () => { const S2 = BT.newGame('sandbox'); BT.sbApply(S2, cfg); return S2; }; make = mk; startLevel('sandbox', false, mk()); /* Restart keeps the shared setup */ renderSb(); renderInsp(true); renderClient(true); pushToast(t('sbLoaded'), 'ok'); } }
 if (Q.get('level') && BT.LEVEL(Q.get('level'))) startLevel(Q.get('level'), !Q.has('nobrief'));
 requestAnimationFrame(frame);
 if (TEST) setTimeout(runTestsUI, 50);
